@@ -13,10 +13,14 @@
 _Static_assert(BSP_LCD_W == 240 && BSP_LCD_H == 320,
                "Vice Grid layout targets the Passport portrait panel");
 
+_Static_assert((int)GTA_MAP_W == (int)BSP_LCD_W && (int)GTA_MAP_H == (int)BSP_LCD_H,
+               "Map geometry must match the full Passport panel");
+
+enum { HUD_INSET = 8, HUD_W = GTA_MAP_W - 2 * HUD_INSET, TRACK_W = HUD_W - 16 };
 static const char *TAG = "vice_grid";
 static gta_nav_t s_nav;
 static QueueHandle_t s_input;
-static lv_obj_t *s_map, *s_badge, *s_step, *s_distance, *s_progress, *s_turn, *s_ring;
+static lv_obj_t *s_map, *s_badge, *s_step, *s_distance, *s_progress, *s_turn, *s_progress_fill;
 static int64_t s_last_us;
 static bool s_buttons_ok;
 static bool s_link_mode, s_ble_ok, s_live_visible;
@@ -64,13 +68,6 @@ static void line(lv_layer_t *layer, int x, int y, gta_segment_t seg, unsigned co
     lv_draw_line(layer, &style);
 }
 
-static void map_stroke(lv_layer_t *layer, int x, int y, gta_segment_t seg,
-                       unsigned color, int width)
-{
-    if (gta_circle_clip(&seg, GTA_MAP_W / 2, 102 - width / 2))
-        line(layer, x, y, seg, color, width);
-}
-
 static void render_district(lv_layer_t *layer, int x, int y, gta_point_t camera)
 {
     const gta_segment_t banks[] = {
@@ -81,7 +78,7 @@ static void render_district(lv_layer_t *layer, int x, int y, gta_point_t camera)
     gta_segment_t v;
     for (unsigned i = 0; i < sizeof(banks) / sizeof(banks[0]); ++i) {
         if (gta_project(banks[i], camera, s_nav.zoom, &v))
-            map_stroke(layer, x, y, v, i == 0 ? 0x59CCDF : 0xA0D791,
+            line(layer, x, y, v, i == 0 ? 0x59CCDF : 0xA0D791,
                        17);
     }
 }
@@ -98,14 +95,14 @@ static void draw_map(lv_event_t *event)
         const gta_live_frame_t *f = &s_live.frame;
         for (unsigned j = 0; j < f->road_count; ++j) {
             if (gta_project_live(f->roads[j], s_nav.zoom, &seg)) {
-                map_stroke(layer, x, y, seg, 0xB5A4BF, 8);
-                map_stroke(layer, x, y, seg, 0x51435E, 4);
+                line(layer, x, y, seg, 0xB5A4BF, 8);
+                line(layer, x, y, seg, 0x51435E, 4);
             }
         }
         for (unsigned j = 0; j + 1 < f->count; ++j) {
             if (gta_project_live((gta_segment_t){f->points[j], f->points[j + 1]}, s_nav.zoom, &seg)) {
-                map_stroke(layer, x, y, seg, 0x36203F, 8);
-                map_stroke(layer, x, y, seg, 0xE23BE5, 5);
+                line(layer, x, y, seg, 0x36203F, 8);
+                line(layer, x, y, seg, 0xE23BE5, 5);
             }
         }
         static const gta_point_t headings[] = {
@@ -124,8 +121,8 @@ static void draw_map(lv_event_t *event)
     render_district(layer, x, y, shot.player);
     for (size_t i = 0; i < GTA_STREET_COUNT; ++i) {
         if (gta_project(gta_streets[i], shot.player, s_nav.zoom, &seg)) {
-            map_stroke(layer, x, y, seg, 0x877599, 9);
-            map_stroke(layer, x, y, seg, 0x40324D, 5);
+            line(layer, x, y, seg, 0x877599, 9);
+            line(layer, x, y, seg, 0x40324D, 5);
         }
     }
     if (s_nav.mode != GTA_DONE) {
@@ -133,8 +130,8 @@ static void draw_map(lv_event_t *event)
         for (size_t j = shot.leg; j + 1 < GTA_ROUTE_COUNT; ++j) {
             gta_segment_t leg = {j == shot.leg ? shot.player : gta_route[j], gta_route[j + 1]};
             if (gta_project(leg, shot.player, s_nav.zoom, &seg)) {
-                map_stroke(layer, x, y, seg, 0x36203F, 8);
-                map_stroke(layer, x, y, seg, 0xE23BE5, 5);
+                line(layer, x, y, seg, 0x36203F, 8);
+                line(layer, x, y, seg, 0xE23BE5, 5);
             }
         }
     }
@@ -183,22 +180,36 @@ static void draw_turn(lv_event_t *event)
     line(layer, x, y, (gta_segment_t){{shoulder, 21}, {end, 13}}, 0x6FE7E2, 4);
 }
 
+static void set_progress(unsigned percent)
+{
+    if (percent == 0) {
+        lv_obj_add_flag(s_progress_fill, LV_OBJ_FLAG_HIDDEN);
+    } else {
+        lv_obj_set_width(s_progress_fill, (TRACK_W * percent + 99U) / 100U);
+        lv_obj_remove_flag(s_progress_fill, LV_OBJ_FLAG_HIDDEN);
+    }
+}
+
 static void refresh(void)
 {
     static const char *maneuvers[] = {"STRAIGHT", "TURN LEFT", "TURN RIGHT", "FINISH"};
     if (s_link_mode) {
         const gta_live_frame_t *f = &s_live.frame;
-        lv_obj_set_style_bg_color(s_map, lv_color_hex(s_live_visible && f->road_count ? 0xE5D3EE : 0x2C263D), 0);
-        lv_arc_set_value(s_ring, s_live_visible ? f->progress_pct : 0);
+        lv_obj_set_style_bg_color(s_map, lv_color_hex(s_live_visible ? 0xE5D3EE : 0x2C263D), 0);
+        set_progress(s_live_visible ? f->progress_pct : 0);
         lv_label_set_text(s_badge, !s_ble_ok ? "BLE OFF" : s_live_visible ? "LIVE / GPS" : "PHONE");
         lv_label_set_text(s_step, s_live_visible ? maneuvers[f->turn] :
                           s_live.connected ? "WAIT / OLD GPS" : "CONNECT PHONE");
         if (s_live_visible) {
             lv_label_set_text_fmt(s_distance, "%u m", (unsigned)f->next_m);
-            if (f->speed_kmh != 255)
-                lv_label_set_text_fmt(s_progress, "%u km/h    %u m",
+            if (f->speed_kmh != 255 && f->remaining_m < 1000)
+                lv_label_set_text_fmt(s_progress, "%u km/h  %u m",
                                       (unsigned)f->speed_kmh, (unsigned)f->remaining_m);
-            else lv_label_set_text_fmt(s_progress, "ROUTE %u m", (unsigned)f->remaining_m);
+            else if (f->speed_kmh != 255)
+                lv_label_set_text_fmt(s_progress, "%u km/h  %u.%u km",
+                                      (unsigned)f->speed_kmh, (unsigned)f->remaining_m / 1000,
+                                      ((unsigned)f->remaining_m % 1000) / 100);
+            else lv_label_set_text_fmt(s_progress, "LEFT %u m", (unsigned)f->remaining_m);
         } else {
             lv_label_set_text(s_distance, "--");
             lv_label_set_text(s_progress, "NO LIVE ROUTE");
@@ -209,13 +220,13 @@ static void refresh(void)
     }
     gta_snapshot_t shot = gta_snapshot(&s_nav);
     lv_obj_set_style_bg_color(s_map, lv_color_hex(0xE5D3EE), 0);
-    lv_arc_set_value(s_ring, (605 - shot.remaining_m) * 100 / 605);
+    set_progress((605 - shot.remaining_m) * 100 / 605);
     lv_label_set_text(s_badge, s_nav.mode == GTA_DONE ? "SIM / END" :
                       s_nav.mode == GTA_PAUSED ? "SIM / HOLD" : "SIM / LIVE");
     lv_label_set_text(s_step, s_nav.mode == GTA_DONE ? "ARRIVED" : maneuvers[shot.turn]);
     if (s_nav.mode == GTA_DONE) lv_label_set_text(s_distance, "REPLAY");
     else lv_label_set_text_fmt(s_distance, "%u m", (unsigned)shot.next_m);
-    lv_label_set_text_fmt(s_progress, "ROUTE %u m  /  Z%u",
+    lv_label_set_text_fmt(s_progress, "%u m  /  Z%u",
                           (unsigned)shot.remaining_m, (unsigned)s_nav.zoom + 1);
     lv_obj_invalidate(s_map);
     lv_obj_invalidate(s_turn);
@@ -281,33 +292,25 @@ static void create_screen(void)
     lv_obj_remove_flag(scr, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_set_style_bg_color(scr, lv_color_hex(0x0B101A), 0);
     lv_obj_set_style_bg_opa(scr, LV_OPA_COVER, 0);
-    label(scr, 17, 12, "VICE GRID", &lv_font_montserrat_20, 0xF4F7FD);
-    s_badge = label(scr, 139, 15, "", &lv_font_montserrat_14, 0x6FE7E2);
-    s_map = box(scr, 12, 39, GTA_MAP_W, GTA_MAP_H, 0xE5D3EE, LV_RADIUS_CIRCLE);
+    /* Draw all roads on the portrait viewport: no circular mask or blank corners. */
+    s_map = box(scr, 0, 0, GTA_MAP_W, GTA_MAP_H, 0xE5D3EE, 0);
     lv_obj_add_event_cb(s_map, draw_map, LV_EVENT_DRAW_MAIN, NULL);
-    s_ring = lv_arc_create(s_map);
-    lv_obj_set_size(s_ring, 216, 216);
-    lv_obj_set_pos(s_ring, 0, 0);
-    lv_obj_remove_flag(s_ring, LV_OBJ_FLAG_CLICKABLE);
-    lv_obj_remove_style(s_ring, NULL, LV_PART_KNOB);
-    lv_arc_set_bg_angles(s_ring, 0, 360);
-    lv_arc_set_rotation(s_ring, 270);
-    lv_obj_set_style_arc_width(s_ring, 4, LV_PART_MAIN);
-    lv_obj_set_style_arc_width(s_ring, 4, LV_PART_INDICATOR);
-    lv_obj_set_style_arc_color(s_ring, lv_color_hex(0x332741), LV_PART_MAIN);
-    lv_obj_set_style_arc_color(s_ring, lv_color_hex(0xFFC15A), LV_PART_INDICATOR);
-    lv_obj_set_style_bg_opa(s_ring, LV_OPA_TRANSP, LV_PART_MAIN);
-    lv_obj_t *north = label(s_map, 102, 10, "N", &lv_font_montserrat_14, 0xFFFFFF);
-    lv_obj_set_style_bg_color(north, lv_color_hex(0x30263D), 0);
-    lv_obj_set_style_bg_opa(north, LV_OPA_COVER, 0);
-    s_progress = label(s_map, 47, 174, "", &lv_font_montserrat_14, 0xF9EAFF);
-    lv_obj_set_style_bg_color(s_progress, lv_color_hex(0x342540), 0);
-    lv_obj_set_style_bg_opa(s_progress, LV_OPA_COVER, 0);
-    lv_obj_t *card = box(scr, 12, 260, 216, 46, 0x221A32, 8);
-    s_turn = box(card, 12, 5, 43, 37, 0x221A32, 0);
+
+    lv_obj_t *card = box(scr, HUD_INSET, HUD_INSET, HUD_W, 52, 0x221A32, 8);
+    s_turn = box(card, 8, 8, 43, 37, 0x221A32, 0);
+    lv_obj_set_style_bg_opa(s_turn, LV_OPA_TRANSP, 0);
     lv_obj_add_event_cb(s_turn, draw_turn, LV_EVENT_DRAW_MAIN, NULL);
-    s_step = label(card, 66, 3, "", &lv_font_montserrat_14, 0xC9B5D5);
-    s_distance = label(card, 66, 19, "", &lv_font_montserrat_20, 0xFFFFFF);
+    s_step = label(card, 58, 5, "", &lv_font_montserrat_14, 0xDDCBE8);
+    s_distance = label(card, 58, 23, "", &lv_font_montserrat_20, 0xFFFFFF);
+
+    lv_obj_t *north = box(scr, GTA_MAP_W - 33, 69, 24, 22, 0x30263D, 5);
+    label(north, 6, 3, "N", &lv_font_montserrat_14, 0xFFFFFF);
+
+    lv_obj_t *footer = box(scr, HUD_INSET, GTA_MAP_H - 39, HUD_W, 31, 0x221A32, 7);
+    s_progress = label(footer, 8, 3, "", &lv_font_montserrat_14, 0xF9EAFF);
+    s_badge = label(footer, 141, 3, "", &lv_font_montserrat_14, 0x6FE7E2);
+    lv_obj_t *track = box(footer, 8, 23, TRACK_W, 4, 0x584463, 2);
+    s_progress_fill = box(track, 0, 0, 1, 4, 0xFFC15A, 2);
     if (!s_buttons_ok) lv_obj_set_style_bg_color(card, lv_color_hex(0x592B3E), 0);
     refresh();
     lv_screen_load(scr);

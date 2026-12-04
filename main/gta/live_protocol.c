@@ -1,5 +1,4 @@
 #include "live_protocol.h"
-#include <math.h>
 
 static unsigned u16le(const uint8_t *p) { return (unsigned)p[0] | ((unsigned)p[1] << 8); }
 static int16_t i16le(const uint8_t *p)
@@ -114,25 +113,4 @@ bool gta_project_live(gta_segment_t world, unsigned zoom, gta_segment_t *out)
         else { x1 = x; y1 = y; }
     }
     return false;
-}
-
-bool gta_circle_clip(gta_segment_t *seg, int center, int radius)
-{
-    const int sx = seg->a.x - center, sy = seg->a.y - center;
-    const int dx = seg->b.x - seg->a.x, dy = seg->b.y - seg->a.y;
-    const int length = dx * dx + dy * dy;
-    if (!length) return false;
-    const int dot = sx * dx + sy * dy;
-    const int outside_radius = sx * sx + sy * sy - radius * radius;
-    const float disc = (float)dot * dot - (float)length * outside_radius;
-    if (disc <= 0.0f) return false;
-    const float root = sqrtf(disc);
-    const float first = (-dot - root) / length;
-    const float last = (-dot + root) / length;
-    const float from = first > 0 ? first : 0, to = last < 1 ? last : 1;
-    if (from >= to) return false;
-    const int ax = seg->a.x, ay = seg->a.y;
-    seg->a = (gta_point_t){(int16_t)lroundf(ax + dx * from), (int16_t)lroundf(ay + dy * from)};
-    seg->b = (gta_point_t){(int16_t)lroundf(ax + dx * to), (int16_t)lroundf(ay + dy * to)};
-    return true;
 }

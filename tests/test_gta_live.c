@@ -41,9 +41,10 @@ int main(void)
     assert(gta_project_live((gta_segment_t){{-1200, 1200}, {1200, -1200}}, 1, &seg));
     assert(seg.a.y <= GTA_MAP_H - 5 && seg.b.y >= 4);
     assert(!gta_project_live((gta_segment_t){{0, -800}, {10, -850}}, 1, &seg));
-    seg = (gta_segment_t){{0, 108}, {216, 108}};
-    assert(gta_circle_clip(&seg, 108, 100) && seg.a.x == 8 && seg.b.x == 208);
-    seg = (gta_segment_t){{0, 0}, {10, 10}};
-    assert(!gta_circle_clip(&seg, 108, 100));
-    puts("GTA phone frames, timeout, and diagonal map clipping: PASS");
+    /* Formerly hidden by circular clipping; visible on the rectangular panel. */
+    assert(gta_project_live((gta_segment_t){{-153, -174}, {-90, -162}}, 2, &seg));
+    assert(seg.a.x == 4 && seg.a.y < 28 && seg.b.x < 35);
+    assert(gta_project_live((gta_segment_t){{94, 55}, {210, 160}}, 2, &seg));
+    assert(seg.b.x == GTA_MAP_W - 5 && seg.a.y > GTA_ANCHOR_Y);
+    puts("GTA phone frames, timeout, and rectangular viewport: PASS");
 }

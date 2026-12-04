@@ -40,8 +40,8 @@ does not fetch a road dataset, plan/reroute a motorcycle trip, or determine lega
 road access. Navigation points are processed locally; the OS-provided map
 preview may load basemap tiles from Apple.
 
-The display uses a circular pale street map, dark street lines, magenta course,
-a rider chevron and an amber progress ring. Without a road file, real phone mode
+The display uses a full-bleed 240×320 portrait street map, dark street lines, magenta course,
+a rider chevron and an amber progress bar. Without a road file, real phone mode
 draws the imported route alone, never fictitious roads. The BLE protocol uses
 bounded compact writes and assembles complete frames before display; a
 disconnect, explicit clear, or 4.5-second stale timeout removes the direction.
@@ -54,7 +54,7 @@ phone may need to pair again.
 
 Keep the existing partition table and data; do not use full-chip erase. Before
 flashing, identify the exact ESP32-C3 Passport USB device and take the applicable
-data-preservation precautions. Check dark/bright legibility, circle clipping,
+data-preservation precautions. Check dark/bright legibility, coverage at all four rectangular edges,
 screen refresh and button behavior on-device. For a bench-only phone substitute,
 install Bleak in an isolated Python environment and run
 `python tools/vice-grid-smoke.py` from the Mac after entering PHONE mode. Confirm

@@ -41,4 +41,3 @@ int gta_live_decode(gta_live_receiver_t *rx, const uint8_t *packet, size_t len,
                     uint32_t now_ms, gta_live_frame_t *output);
 bool gta_live_fresh(uint32_t received_ms, uint32_t now_ms);
 bool gta_project_live(gta_segment_t world, unsigned zoom, gta_segment_t *result);
-bool gta_circle_clip(gta_segment_t *seg, int center, int radius);

@@ -24,7 +24,7 @@ typedef struct {
     gta_turn_t turn;
 } gta_snapshot_t;
 
-enum { GTA_MAP_W = 216, GTA_MAP_H = 216, GTA_ANCHOR_X = 108, GTA_ANCHOR_Y = 139,
+enum { GTA_MAP_W = 240, GTA_MAP_H = 320, GTA_ANCHOR_X = 120, GTA_ANCHOR_Y = 201,
        GTA_SIM_KMH = 36, GTA_STREET_COUNT = 15, GTA_ROUTE_COUNT = 7 };
 
 extern const gta_segment_t gta_streets[GTA_STREET_COUNT];
