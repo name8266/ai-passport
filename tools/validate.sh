@@ -35,6 +35,9 @@ run_static_checks() {
     "${CC:-cc}" -std=c11 -Wall -Wextra -Werror -Imain/gta \
         tests/test_gta_nav.c main/gta/nav_model.c -o "${test_dir}/test_gta_nav"
     "${test_dir}/test_gta_nav"
+    "${CC:-cc}" -std=c11 -Wall -Wextra -Werror -Imain/gta \
+        tests/test_gta_live.c main/gta/live_protocol.c -lm -o "${test_dir}/test_gta_live"
+    "${test_dir}/test_gta_live"
     "${CC:-cc}" -std=c11 -Wall -Wextra -Werror -Icomponents/bsp/src \
         tests/test_bsp_display_rounding.c components/bsp/src/bsp_display_rounding.c \
         -o "${test_dir}/test_bsp_display_rounding"

@@ -7,6 +7,7 @@
 #include "freertos/queue.h"
 #include "lvgl.h"
 #include "nav_model.h"
+#include "live_ble.h"
 
 
 _Static_assert(BSP_LCD_W == 240 && BSP_LCD_H == 320,
@@ -15,9 +16,13 @@ _Static_assert(BSP_LCD_W == 240 && BSP_LCD_H == 320,
 static const char *TAG = "vice_grid";
 static gta_nav_t s_nav;
 static QueueHandle_t s_input;
-static lv_obj_t *s_map, *s_badge, *s_step, *s_distance, *s_progress, *s_turn;
+static lv_obj_t *s_map, *s_badge, *s_step, *s_distance, *s_progress, *s_turn, *s_ring;
 static int64_t s_last_us;
 static bool s_buttons_ok;
+static bool s_link_mode, s_ble_ok, s_live_visible;
+static gta_live_update_t s_live;
+#define INPUT_SWITCH_MODE 8
+
 
 static lv_obj_t *box(lv_obj_t *parent, int x, int y, int w, int h,
                      unsigned color, int radius)
@@ -59,18 +64,68 @@ static void line(lv_layer_t *layer, int x, int y, gta_segment_t seg, unsigned co
     lv_draw_line(layer, &style);
 }
 
+static void map_stroke(lv_layer_t *layer, int x, int y, gta_segment_t seg,
+                       unsigned color, int width)
+{
+    if (gta_circle_clip(&seg, GTA_MAP_W / 2, 102 - width / 2))
+        line(layer, x, y, seg, color, width);
+}
+
+static void render_district(lv_layer_t *layer, int x, int y, gta_point_t camera)
+{
+    const gta_segment_t banks[] = {
+        {{-135, -170}, {-135, 245}}, {{-120, -105}, {-120, 45}},
+        {{-104, -105}, {-104, 45}}, {{-87, -105}, {-87, 45}},
+        {{-71, -105}, {-71, 45}},
+    };
+    gta_segment_t v;
+    for (unsigned i = 0; i < sizeof(banks) / sizeof(banks[0]); ++i) {
+        if (gta_project(banks[i], camera, s_nav.zoom, &v))
+            map_stroke(layer, x, y, v, i == 0 ? 0x59CCDF : 0xA0D791,
+                       17);
+    }
+}
+
 static void draw_map(lv_event_t *event)
 {
     lv_layer_t *layer = lv_event_get_layer(event);
     lv_area_t bounds;
     lv_obj_get_coords(s_map, &bounds);
     int x = bounds.x1, y = bounds.y1;
-    gta_snapshot_t shot = gta_snapshot(&s_nav);
     gta_segment_t seg;
+    if (s_link_mode) {
+        if (!s_live_visible) return;
+        const gta_live_frame_t *f = &s_live.frame;
+        for (unsigned j = 0; j < f->road_count; ++j) {
+            if (gta_project_live(f->roads[j], s_nav.zoom, &seg)) {
+                map_stroke(layer, x, y, seg, 0xB5A4BF, 8);
+                map_stroke(layer, x, y, seg, 0x51435E, 4);
+            }
+        }
+        for (unsigned j = 0; j + 1 < f->count; ++j) {
+            if (gta_project_live((gta_segment_t){f->points[j], f->points[j + 1]}, s_nav.zoom, &seg)) {
+                map_stroke(layer, x, y, seg, 0x36203F, 8);
+                map_stroke(layer, x, y, seg, 0xE23BE5, 5);
+            }
+        }
+        static const gta_point_t headings[] = {
+            {0,-10},{7,-7},{10,0},{7,7},{0,10},{-7,7},{-10,0},{-7,-7}
+        };
+        gta_point_t heading = headings[((f->course_deg + 22U) / 45U) % 8U];
+        gta_point_t c = {GTA_ANCHOR_X, GTA_ANCHOR_Y};
+        gta_point_t tip = {c.x + heading.x, c.y + heading.y};
+        line(layer,x,y,(gta_segment_t){{c.x - heading.y / 2 - heading.x / 2,
+             c.y + heading.x / 2 - heading.y / 2},tip},0xF5FAFF,3);
+        line(layer,x,y,(gta_segment_t){{c.x + heading.y / 2 - heading.x / 2,
+             c.y - heading.x / 2 - heading.y / 2},tip},0xF5FAFF,3);
+        return; /* Never draw synthetic roads in phone mode. */
+    }
+    gta_snapshot_t shot = gta_snapshot(&s_nav);
+    render_district(layer, x, y, shot.player);
     for (size_t i = 0; i < GTA_STREET_COUNT; ++i) {
         if (gta_project(gta_streets[i], shot.player, s_nav.zoom, &seg)) {
-            line(layer, x, y, seg, 0x222C3D, 6);
-            line(layer, x, y, seg, 0x526176, 2);
+            map_stroke(layer, x, y, seg, 0x877599, 9);
+            map_stroke(layer, x, y, seg, 0x40324D, 5);
         }
     }
     if (s_nav.mode != GTA_DONE) {
@@ -78,8 +133,8 @@ static void draw_map(lv_event_t *event)
         for (size_t j = shot.leg; j + 1 < GTA_ROUTE_COUNT; ++j) {
             gta_segment_t leg = {j == shot.leg ? shot.player : gta_route[j], gta_route[j + 1]};
             if (gta_project(leg, shot.player, s_nav.zoom, &seg)) {
-                line(layer, x, y, seg, 0x542383, 8);
-                line(layer, x, y, seg, 0xE877FF, 4);
+                map_stroke(layer, x, y, seg, 0x36203F, 8);
+                map_stroke(layer, x, y, seg, 0xE23BE5, 5);
             }
         }
     }
@@ -95,6 +150,8 @@ static void draw_map(lv_event_t *event)
     gta_point_t rear = {c.x - 5 * forward.x, c.y - 5 * forward.y};
     gta_point_t flank_a = {rear.x + 6 * forward.y, rear.y - 6 * forward.x};
     gta_point_t flank_b = {rear.x - 6 * forward.y, rear.y + 6 * forward.x};
+    line(layer, x, y, (gta_segment_t){flank_a, tip}, 0x2A1E3B, 6);
+    line(layer, x, y, (gta_segment_t){flank_b, tip}, 0x2A1E3B, 6);
     line(layer, x, y, (gta_segment_t){flank_a, tip}, 0xF5FAFF, 3);
     line(layer, x, y, (gta_segment_t){flank_b, tip}, 0xF5FAFF, 3);
 }
@@ -104,7 +161,8 @@ static void draw_turn(lv_event_t *event)
     lv_layer_t *layer = lv_event_get_layer(event);
     lv_area_t area;
     lv_obj_get_coords(s_turn, &area);
-    gta_turn_t turn = gta_snapshot(&s_nav).turn;
+    if (s_link_mode && !s_live_visible) return;
+    gta_turn_t turn = s_link_mode ? s_live.frame.turn : gta_snapshot(&s_nav).turn;
     const int x = area.x1, y = area.y1;
     if (turn == GTA_ARRIVE) {
         line(layer, x, y, (gta_segment_t){{11, 27}, {29, 9}}, 0x6FE7E2, 5);
@@ -128,7 +186,30 @@ static void draw_turn(lv_event_t *event)
 static void refresh(void)
 {
     static const char *maneuvers[] = {"STRAIGHT", "TURN LEFT", "TURN RIGHT", "FINISH"};
+    if (s_link_mode) {
+        const gta_live_frame_t *f = &s_live.frame;
+        lv_obj_set_style_bg_color(s_map, lv_color_hex(s_live_visible && f->road_count ? 0xE5D3EE : 0x2C263D), 0);
+        lv_arc_set_value(s_ring, s_live_visible ? f->progress_pct : 0);
+        lv_label_set_text(s_badge, !s_ble_ok ? "BLE OFF" : s_live_visible ? "LIVE / GPS" : "PHONE");
+        lv_label_set_text(s_step, s_live_visible ? maneuvers[f->turn] :
+                          s_live.connected ? "WAIT / OLD GPS" : "CONNECT PHONE");
+        if (s_live_visible) {
+            lv_label_set_text_fmt(s_distance, "%u m", (unsigned)f->next_m);
+            if (f->speed_kmh != 255)
+                lv_label_set_text_fmt(s_progress, "%u km/h    %u m",
+                                      (unsigned)f->speed_kmh, (unsigned)f->remaining_m);
+            else lv_label_set_text_fmt(s_progress, "ROUTE %u m", (unsigned)f->remaining_m);
+        } else {
+            lv_label_set_text(s_distance, "--");
+            lv_label_set_text(s_progress, "NO LIVE ROUTE");
+        }
+        lv_obj_invalidate(s_map);
+        lv_obj_invalidate(s_turn);
+        return;
+    }
     gta_snapshot_t shot = gta_snapshot(&s_nav);
+    lv_obj_set_style_bg_color(s_map, lv_color_hex(0xE5D3EE), 0);
+    lv_arc_set_value(s_ring, (605 - shot.remaining_m) * 100 / 605);
     lv_label_set_text(s_badge, s_nav.mode == GTA_DONE ? "SIM / END" :
                       s_nav.mode == GTA_PAUSED ? "SIM / HOLD" : "SIM / LIVE");
     lv_label_set_text(s_step, s_nav.mode == GTA_DONE ? "ARRIVED" : maneuvers[shot.turn]);
@@ -148,11 +229,27 @@ static void tick(lv_timer_t *timer)
     uint32_t elapsed_ms = (uint32_t)((now - s_last_us) / 1000);
     s_last_us = now;
     uint32_t before = s_nav.progress_cm;
-    gta_advance(&s_nav, elapsed_ms);
+    if (!s_link_mode) gta_advance(&s_nav, elapsed_ms);
     bool changed = before != s_nav.progress_cm;
-    gta_input_t input;
+    gta_live_update_t incoming;
+    if (gta_ble_read(&incoming)) {
+        s_live = incoming;
+        if (s_link_mode) changed = true;
+    }
+    const bool live = s_live.valid && s_live.connected &&
+                      gta_live_fresh(s_live.received, (uint32_t)(now / 1000));
+    if (s_live_visible != live) {
+        ESP_LOGI(TAG, "%s", live ? "Phone route visible" : "Phone route cleared or stale");
+        s_live_visible = live;
+        if (s_link_mode) changed = true;
+    }
+    int input;
     while (xQueueReceive(s_input, &input, 0) == pdTRUE) {
-        gta_input(&s_nav, input);
+        if (input == INPUT_SWITCH_MODE) {
+            s_link_mode = !s_link_mode;
+            ESP_LOGI(TAG, "Screen mode: %s", s_link_mode ? "PHONE" : "SIM");
+        } else if (!s_link_mode || input == GTA_ZOOM_IN || input == GTA_ZOOM_OUT)
+            gta_input(&s_nav, (gta_input_t)input);
         changed = true;
     }
     if (changed) refresh();
@@ -161,12 +258,14 @@ static void tick(lv_timer_t *timer)
 static void handle_key(bsp_btn_t key, bsp_btn_ev_t event, void *ctx)
 {
     (void)ctx;
-    gta_input_t input;
+    int input;
     if (event == BSP_BTN_CLICK) {
         if (key == BSP_BTN_UP) input = GTA_ZOOM_IN;
         else if (key == BSP_BTN_DOWN) input = GTA_ZOOM_OUT;
         else if (key == BSP_BTN_OK) input = GTA_TOGGLE;
         else return;
+    } else if (key == BSP_BTN_UP && event == BSP_BTN_LONG) {
+        input = INPUT_SWITCH_MODE;
     } else if (key == BSP_BTN_OK && event == BSP_BTN_LONG) {
         input = GTA_RESTART;
     } else {
@@ -182,39 +281,54 @@ static void create_screen(void)
     lv_obj_remove_flag(scr, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_set_style_bg_color(scr, lv_color_hex(0x0B101A), 0);
     lv_obj_set_style_bg_opa(scr, LV_OPA_COVER, 0);
-    label(scr, 15, 16, "VICE GRID", &lv_font_montserrat_20, 0xF4F7FD);
-    s_badge = label(scr, 142, 19, "", &lv_font_montserrat_14, 0x6FE7E2);
-    s_map = box(scr, 12, 47, GTA_MAP_W, GTA_MAP_H, 0x171D2C, 8);
+    label(scr, 17, 12, "VICE GRID", &lv_font_montserrat_20, 0xF4F7FD);
+    s_badge = label(scr, 139, 15, "", &lv_font_montserrat_14, 0x6FE7E2);
+    s_map = box(scr, 12, 39, GTA_MAP_W, GTA_MAP_H, 0xE5D3EE, LV_RADIUS_CIRCLE);
     lv_obj_add_event_cb(s_map, draw_map, LV_EVENT_DRAW_MAIN, NULL);
-    label(s_map, 9, 8, "N", &lv_font_montserrat_14, 0xA6B4D1);
-    s_progress = label(s_map, 9, 162, "", &lv_font_montserrat_14, 0xB4BCDA);
-    lv_obj_set_style_bg_color(s_progress, lv_color_hex(0x171D2C), 0);
+    s_ring = lv_arc_create(s_map);
+    lv_obj_set_size(s_ring, 216, 216);
+    lv_obj_set_pos(s_ring, 0, 0);
+    lv_obj_remove_flag(s_ring, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_remove_style(s_ring, NULL, LV_PART_KNOB);
+    lv_arc_set_bg_angles(s_ring, 0, 360);
+    lv_arc_set_rotation(s_ring, 270);
+    lv_obj_set_style_arc_width(s_ring, 4, LV_PART_MAIN);
+    lv_obj_set_style_arc_width(s_ring, 4, LV_PART_INDICATOR);
+    lv_obj_set_style_arc_color(s_ring, lv_color_hex(0x332741), LV_PART_MAIN);
+    lv_obj_set_style_arc_color(s_ring, lv_color_hex(0xFFC15A), LV_PART_INDICATOR);
+    lv_obj_set_style_bg_opa(s_ring, LV_OPA_TRANSP, LV_PART_MAIN);
+    lv_obj_t *north = label(s_map, 102, 10, "N", &lv_font_montserrat_14, 0xFFFFFF);
+    lv_obj_set_style_bg_color(north, lv_color_hex(0x30263D), 0);
+    lv_obj_set_style_bg_opa(north, LV_OPA_COVER, 0);
+    s_progress = label(s_map, 47, 174, "", &lv_font_montserrat_14, 0xF9EAFF);
+    lv_obj_set_style_bg_color(s_progress, lv_color_hex(0x342540), 0);
     lv_obj_set_style_bg_opa(s_progress, LV_OPA_COVER, 0);
-    lv_obj_t *card = box(scr, 12, 241, 216, 55, 0x192333, 8);
-    s_turn = box(card, 12, 10, 43, 37, 0x192333, 0);
+    lv_obj_t *card = box(scr, 12, 260, 216, 46, 0x221A32, 8);
+    s_turn = box(card, 12, 5, 43, 37, 0x221A32, 0);
     lv_obj_add_event_cb(s_turn, draw_turn, LV_EVENT_DRAW_MAIN, NULL);
-    s_step = label(card, 63, 6, "", &lv_font_montserrat_14, 0xACB8D2);
-    s_distance = label(card, 63, 25, "", &lv_font_montserrat_20, 0xFFFFFF);
-    label(scr, 27, 301, s_buttons_ok ? "+/- ZOOM   OK PAUSE" : "BUTTONS OFFLINE",
-          &lv_font_montserrat_14, 0xA6B4D1);
+    s_step = label(card, 66, 3, "", &lv_font_montserrat_14, 0xC9B5D5);
+    s_distance = label(card, 66, 19, "", &lv_font_montserrat_20, 0xFFFFFF);
+    if (!s_buttons_ok) lv_obj_set_style_bg_color(card, lv_color_hex(0x592B3E), 0);
     refresh();
     lv_screen_load(scr);
 }
 
 void app_main(void)
 {
-    ESP_LOGI(TAG, "Vice Grid offline replay; no phone or radios");
+    ESP_LOGI(TAG, "Vice Grid replay and phone preview");
     if (bsp_display_init() != ESP_OK || !bsp_lvgl_init()) {
         ESP_LOGE(TAG, "Passport display initialization failed");
         return;
     }
-    s_input = xQueueCreate(12, sizeof(gta_input_t));
+    s_input = xQueueCreate(12, sizeof(int));
     if (!s_input) {
         ESP_LOGE(TAG, "Input queue allocation failed");
         return;
     }
     s_buttons_ok = bsp_button_init(handle_key, NULL) == ESP_OK;
     if (!s_buttons_ok) ESP_LOGW(TAG, "Buttons unavailable; running the replay without controls");
+    s_ble_ok = gta_ble_start() == ESP_OK;
+    if (!s_ble_ok) ESP_LOGW(TAG, "BLE unavailable; offline replay still works");
     if (!bsp_lvgl_lock(1000)) {
         ESP_LOGE(TAG, "Could not acquire the LVGL lock");
         return;
@@ -228,5 +342,7 @@ void app_main(void)
         ESP_LOGE(TAG, "Replay timer allocation failed");
     }
     bsp_display_backlight(85);
+    ESP_LOGI(TAG, "Screen ready; buttons=%s, radio=%s",
+             s_buttons_ok ? "yes" : "no", s_ble_ok ? "yes" : "no");
     bsp_lvgl_unlock();
 }

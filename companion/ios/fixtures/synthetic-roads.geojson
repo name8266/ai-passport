@@ -1,0 +1,6 @@
+{"type":"FeatureCollection","features":[
+{"type":"Feature","properties":{"source":"synthetic test fixture"},"geometry":{"type":"LineString","coordinates":[[-0.001,0.0013],[0.003,0.0013]]}},
+{"type":"Feature","properties":{"source":"synthetic test fixture"},"geometry":{"type":"LineString","coordinates":[[0.0014,-0.001],[0.0014,0.004]]}},
+{"type":"Feature","properties":{"source":"synthetic test fixture"},"geometry":{"type":"LineString","coordinates":[[-0.001,0.00065],[0.003,0.00065]]}},
+{"type":"Feature","properties":{"source":"synthetic test fixture"},"geometry":{"type":"LineString","coordinates":[[-0.0007,-0.001],[-0.0007,0.004]]}}
+]}

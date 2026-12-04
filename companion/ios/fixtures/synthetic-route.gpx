@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<gpx version="1.1" creator="Vice Grid test fixture" xmlns="http://www.topografix.com/GPX/1/1">
+  <trk><name>Synthetic coast · simulator only</name><trkseg>
+    <trkpt lat="0.00000" lon="0.00000"><time>2026-01-01T00:00:00Z</time></trkpt>
+    <trkpt lat="0.00130" lon="0.00000"><time>2026-01-01T00:00:15Z</time></trkpt>
+    <trkpt lat="0.00130" lon="0.00140"><time>2026-01-01T00:00:31Z</time></trkpt>
+    <trkpt lat="0.00245" lon="0.00140"><time>2026-01-01T00:00:44Z</time></trkpt>
+  </trkseg></trk>
+</gpx>

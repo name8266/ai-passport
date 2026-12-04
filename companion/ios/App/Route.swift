@@ -1,0 +1,144 @@
+import CoreLocation
+import Foundation
+
+enum Turn: UInt8 { case straight, left, right, arrive }
+struct Vec {
+    var x: Double
+    var y: Double
+    static func - (a: Self, b: Self) -> Self { .init(x: a.x - b.x, y: a.y - b.y) }
+    static func + (a: Self, b: Self) -> Self { .init(x: a.x + b.x, y: a.y + b.y) }
+    static func * (a: Self, b: Double) -> Self { .init(x: a.x * b, y: a.y * b) }
+    var length: Double { hypot(x, y) }
+    func dot(_ b: Self) -> Double { x * b.x + y * b.y }
+}
+struct Snapshot {
+    let points: [Vec]
+    let turn: Turn
+    let next: Double
+    let remaining: Double
+    let course: Double
+    let speed: Double?
+    let progress: Double
+    let streets: [Street]
+}
+enum RouteError: LocalizedError {
+    case invalidGPX, tooLarge, multipleTracks
+    var errorDescription: String? {
+        switch self {
+        case .invalidGPX: return "No usable route in this GPX file."
+        case .tooLarge: return "GPX exceeds the import limit. Export a smaller route."
+        case .multipleTracks: return "Export one continuous track or route per GPX file."
+        }
+    }
+}
+final class GPX: NSObject, XMLParserDelegate {
+    private(set) var coordinates: [CLLocationCoordinate2D] = []
+    private var sections = 0
+    private var failed: RouteError?
+    static func read(_ data: Data) throws -> [CLLocationCoordinate2D] {
+        guard data.count <= 5_000_000 else { throw RouteError.tooLarge }
+        let reader = GPX()
+        let parser = XMLParser(data: data)
+        parser.shouldResolveExternalEntities = false
+        parser.delegate = reader
+        let ok = parser.parse()
+        if let problem = reader.failed { throw problem }
+        guard ok, reader.coordinates.count >= 2 else { throw RouteError.invalidGPX }
+        return reader.coordinates
+    }
+    func parser(_ parser: XMLParser, didStartElement name: String, namespaceURI: String?,
+                qualifiedName: String?, attributes a: [String: String]) {
+        let tag = name.split(separator: ":").last.map(String.init) ?? name
+        if tag == "trkseg" || tag == "rte" {
+            sections += 1
+            if sections > 1 { failed = .multipleTracks; parser.abortParsing() }
+        }
+        guard tag == "trkpt" || tag == "rtept",
+              let lat = a["lat"].flatMap(Double.init), let lon = a["lon"].flatMap(Double.init),
+              lat.isFinite, lon.isFinite, abs(lat) <= 90, abs(lon) <= 180 else { return }
+        if coordinates.count >= 15000 { failed = .tooLarge; parser.abortParsing(); return }
+        coordinates.append(.init(latitude: lat, longitude: lon))
+    }
+}
+struct Route {
+    let origin: CLLocationCoordinate2D
+    private let points: [Vec]
+    private let distance: [Double]
+    private let turnAt: [(index: Int, turn: Turn)]
+    var roads: RoadLayer?
+    private var along: Double?
+    private var lastSample: Date?
+    let total: Double
+    init(_ coordinates: [CLLocationCoordinate2D]) throws {
+        guard let origin = coordinates.first else { throw RouteError.invalidGPX }
+        self.origin = origin
+        var points: [Vec] = []
+        var dist: [Double] = []
+        for c in coordinates {
+            let p = Self.project(c, from: origin)
+            let leg = points.last.map { (p - $0).length } ?? 0
+            if !points.isEmpty && leg < 2 { continue }
+            points.append(p); dist.append((dist.last ?? 0) + leg)
+        }
+        guard points.count >= 2, let last = dist.last, last >= 8 else { throw RouteError.invalidGPX }
+        self.points = points; self.distance = dist; total = last
+        var turns: [(Int, Turn)] = []
+        for i in 1..<(points.count - 1) {
+            let a = points[i] - points[i - 1], b = points[i + 1] - points[i]
+            let angle = atan2(a.x * b.y - a.y * b.x, a.dot(b)) * 180 / .pi
+            if abs(angle) >= 25 { turns.append((i, angle > 0 ? .right : .left)) }
+        }
+        self.turnAt = turns
+    }
+    static func project(_ c: CLLocationCoordinate2D, from o: CLLocationCoordinate2D) -> Vec {
+        let longitude = (c.longitude - o.longitude + 540).truncatingRemainder(dividingBy: 360) - 180
+        return .init(x: longitude * 111_195 * cos(o.latitude * .pi / 180),
+                     y: (o.latitude - c.latitude) * 111_195)
+    }
+    mutating func update(_ location: CLLocation) -> Snapshot? {
+        let p = Self.project(location.coordinate, from: origin)
+        guard p.x.isFinite, p.y.isFinite, location.horizontalAccuracy >= 0,
+              location.horizontalAccuracy < 45, abs(location.timestamp.timeIntervalSinceNow) < 6 else { return nil }
+        var best: (gap: Double, meters: Double, i: Int, snapped: Vec)?
+        let previous = along
+        let elapsed = lastSample.map { max(0, location.timestamp.timeIntervalSince($0)) } ?? 0
+        for i in 0..<(points.count - 1) {
+            if let previous,
+               (distance[i + 1] < previous - 65 || distance[i] > previous + max(120, 55 * elapsed)) { continue }
+            let a = points[i], delta = points[i + 1] - a
+            let t = min(1, max(0, (p - a).dot(delta) / delta.dot(delta)))
+            let on = a + delta * t
+            let score = (on - p).length
+            if best.map({score < $0.gap}) ?? true { best = (score, distance[i] + delta.length * t, i, on) }
+        }
+        guard let match = best, match.gap <= max(32, location.horizontalAccuracy * 1.25) else { return nil }
+        along = match.meters; lastSample = location.timestamp
+        let left = total - match.meters
+        let nextTurn = turnAt.first { distance[$0.index] - match.meters > 5 }
+        let turn = nextTurn?.turn ?? .arrive
+        let next = nextTurn.map { distance[$0.index] - match.meters } ?? left
+        let leg = points[match.i + 1] - points[match.i]
+        let inferred = atan2(leg.x, -leg.y) * 180 / .pi
+        let heading = location.course >= 0 && location.speed >= 1 ? location.course : inferred
+        let course = (heading + 360).truncatingRemainder(dividingBy: 360)
+        // Keep the next visible bends first, within a bounded distance and packet budget.
+        var view = [match.snapped - p]
+        let limit = 500.0
+        for j in (match.i + 1)..<points.count {
+            if distance[j] - match.meters > limit {
+                let a = points[j - 1], b = points[j]
+                let t = (match.meters + limit - distance[j - 1]) / (distance[j] - distance[j - 1])
+                view.append(a + (b - a) * min(1, max(0, t)) - p)
+                break
+            }
+            if j == points.count - 1 || (points[j] - p - view.last!).length >= 7 {
+                view.append(points[j] - p)
+            }
+            if view.count == 18 { break }
+        }
+        return .init(points: view, turn: turn, next: next, remaining: left, course: course,
+                     speed: location.speed >= 0 ? location.speed * 3.6 : nil,
+                     progress: match.meters / total * 100,
+                     streets: roads?.near(p) ?? [])
+    }
+}
