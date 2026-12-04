@@ -1,0 +1,8 @@
+menu "Passport application"
+    config PASSPORT_GTA_NAV
+        bool "Boot directly into the Vice Grid navigation prototype"
+        default y
+        help
+            Run the offline navigation replay instead of the BSP test menu.
+            Turn off to build the original hardware reference demo.
+endmenu
