@@ -13,6 +13,9 @@
 #include "services/gatt/ble_svc_gatt.h"
 #include <string.h>
 
+/* ESP-IDF NimBLE store implementation; CONFIG_BT_NIMBLE_NVS_PERSIST stays off. */
+extern void ble_store_config_init(void);
+
 static const char *TAG = "vice_ble";
 static const char *NAME = "ViceGrid";
 static const ble_uuid128_t SERVICE = BLE_UUID128_INIT(
@@ -84,6 +87,18 @@ static int gap_event(struct ble_gap_event *event, void *arg)
             if (rc && rc != BLE_HS_EALREADY) ESP_LOGW(TAG, "pairing start: %d", rc);
         }
         break;
+    case BLE_GAP_EVENT_ENC_CHANGE: {
+        struct ble_gap_conn_desc desc;
+        int rc = ble_gap_conn_find(event->enc_change.conn_handle, &desc);
+        bool encrypted = rc == 0 && desc.sec_state.encrypted;
+        ESP_LOGI(TAG, "Link encryption: status=%d encrypted=%u",
+                 event->enc_change.status, (unsigned)encrypted);
+        if (!encrypted) {
+            s_receiver.receiving = false;
+            status();
+        }
+        break;
+    }
     case BLE_GAP_EVENT_DISCONNECT:
         s_connected = false;
         s_receiver.receiving = false;
@@ -124,11 +139,14 @@ esp_err_t gta_ble_start(void)
     if (err != ESP_OK) goto fail;
     ble_svc_gap_init();
     ble_svc_gatt_init();
-    /* Bonding is deliberately off: iOS can establish encrypted pairing anew.
-     * No GPS history, pairing keys or navigation payloads are retained. */
+    /* Central devices can negotiate encrypted pairing and reconnect during
+     * this boot. Keep keys only in RAM; no GPS history/settings are stored. */
     ble_hs_cfg.sm_io_cap = BLE_HS_IO_NO_INPUT_OUTPUT;
-    ble_hs_cfg.sm_bonding = 0;
+    ble_hs_cfg.sm_bonding = 1;
     ble_hs_cfg.sm_sc = 1;
+    ble_hs_cfg.sm_our_key_dist |= BLE_SM_PAIR_KEY_DIST_ENC | BLE_SM_PAIR_KEY_DIST_ID;
+    ble_hs_cfg.sm_their_key_dist |= BLE_SM_PAIR_KEY_DIST_ENC | BLE_SM_PAIR_KEY_DIST_ID;
+    ble_hs_cfg.store_status_cb = ble_store_util_status_rr;
     int rc = ble_svc_gap_device_name_set(NAME);
     if (!rc) rc = ble_gatts_count_cfg(SVCS);
     if (!rc) rc = ble_gatts_add_svcs(SVCS);
@@ -139,6 +157,7 @@ esp_err_t gta_ble_start(void)
     }
     ble_hs_cfg.sync_cb = on_sync;
     ble_hs_cfg.reset_cb = on_reset;
+    ble_store_config_init();
     nimble_port_freertos_init(host_task);
     return ESP_OK;
 fail:

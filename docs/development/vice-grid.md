@@ -46,7 +46,9 @@ draws the imported route alone, never fictitious roads. The BLE protocol uses
 bounded compact writes and assembles complete frames before display; a
 disconnect, explicit clear, or 4.5-second stale timeout removes the direction.
 The client uses background-location and central BLE modes; lock-screen behavior
-and pairing need physical validation.
+and pairing need physical validation. Route writes require an encrypted link.
+Passport keeps pairing keys only in working memory; after a power cycle the
+phone may need to pair again.
 
 ### Hardware acceptance
 
