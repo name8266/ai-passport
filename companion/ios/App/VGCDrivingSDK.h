@@ -1,4 +1,5 @@
 #import <Foundation/Foundation.h>
+#import <CoreLocation/CoreLocation.h>
 NS_ASSUME_NONNULL_BEGIN
 @interface VGCDrivingSDK : NSObject
 @property(nonatomic, readonly) BOOL available;
@@ -10,6 +11,7 @@ NS_ASSUME_NONNULL_BEGIN
 - (BOOL)searchFor:(NSString *)query NS_SWIFT_NAME(search(query:));
 - (BOOL)planToLatitude:(double)latitude longitude:(double)longitude NS_SWIFT_NAME(plan(latitude:longitude:));
 - (BOOL)beginSimulation:(BOOL)simulated NS_SWIFT_NAME(begin(simulated:));
+- (CLLocationCoordinate2D)alignStreetCoordinate:(CLLocationCoordinate2D)coordinate NS_SWIFT_NAME(alignStreet(_:));
 - (void)stop;
 - (void)disable;
 @end

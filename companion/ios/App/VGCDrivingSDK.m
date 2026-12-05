@@ -104,6 +104,13 @@
 #endif
 }
 
+- (CLLocationCoordinate2D)alignStreetCoordinate:(CLLocationCoordinate2D)coordinate {
+#if VG_AMAP
+    return AMapCoordinateConvert(coordinate, AMapCoordinateTypeGPS);
+#else
+    return coordinate;
+#endif
+}
 - (void)stop {
 #if VG_AMAP
     self.awaitingRoute = NO;
@@ -191,7 +198,7 @@
     if(!info || !self.navigating || self.weakGPS) return;
     [self emitRoute:m];
     NSMutableDictionary *frame = [@{@"icon":@(info.iconType), @"next":@(info.segmentRemainDistance),
-        @"remaining":@(info.routeRemainDistance), @"road":info.nextRoadName ?: @""} mutableCopy];
+        @"remaining":@(info.routeRemainDistance), @"road":info.nextRoadName ?: @"", @"currentRoad":info.currentRoadName ?: @""} mutableCopy];
     if (self.lastPose && CACurrentMediaTime()-self.lastPoseAt < 3.5) [frame addEntriesFromDictionary:self.lastPose];
     NSDictionary *value = [frame copy];
     dispatch_async(dispatch_get_main_queue(), ^{ if(self.navigating && self.onGuidance) self.onGuidance(value); });

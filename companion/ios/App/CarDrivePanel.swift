@@ -6,6 +6,7 @@ struct CarDrivePanel: View {
     @State private var query = ""
     @State private var key = ""
     @State private var privacyPrompt = false
+    @State private var streetPrompt = false
     var body: some View {
         Section("汽车导航 · 高德") {
             if !model.available {
@@ -46,6 +47,16 @@ struct CarDrivePanel: View {
                 default:
                     Button("取消或停止", role: .destructive) { model.stop() }
                 }
+                if !model.currentRoad.isEmpty { Text("当前："+model.currentRoad).font(.caption) }
+                if !model.nextRoad.isEmpty { Text("下一路口："+model.nextRoad).font(.headline) }
+                if model.streetsEnabled {
+                    Text(model.streetStatus).font(.caption)
+                    Link("道路数据：OpenStreetMap · OpenMapTiles · OpenFreeMap",
+                         destination: URL(string:"https://www.openstreetmap.org/copyright")!)
+                    Button("关闭周边路网") { model.setStreetContext(false) }
+                } else {
+                    Button("启用真实道路底图") { streetPrompt = true }
+                }
                 if model.remaining > 0 { Text("剩余 \(model.remaining) 米").font(.caption) }
                 DisclosureGroup("高德隐私与 Key") {
                     Link("高德开放平台隐私权政策", destination: model.privacyURL)
@@ -55,6 +66,12 @@ struct CarDrivePanel: View {
                 Text("这里只规划汽车路线，不判断摩托车禁行。").font(.caption).foregroundStyle(.secondary)
             }
             Text(model.message).font(.caption)
+        }
+        .alert("启用周边道路", isPresented: $streetPrompt) {
+            Button("启用") { model.setStreetContext(true) }
+            Button("取消", role:.cancel) {}
+        } message: {
+            Text("手机会向 OpenFreeMap 请求路线附近地图块，服务商会看到地图块编号，可推断大致地区。不会发送高德 Key；道路只用于显示，不参与高德算路。")
         }
         .confirmationDialog("高德 SDK 隐私说明", isPresented: $privacyPrompt, titleVisibility: .visible) {
             Button("同意并启用高德 SDK") { model.allowSDK() }

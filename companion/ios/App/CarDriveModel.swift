@@ -48,6 +48,15 @@ final class CarDriveModel: NSObject, ObservableObject, CLLocationManagerDelegate
     @Published private(set) var consent = UserDefaults.standard.bool(forKey: "drive.amap-privacy.v1")
     @Published private(set) var hasKey = DriveKey.read() != nil
     @Published private(set) var busySearch = false
+    @Published private(set) var streetsEnabled = UserDefaults.standard.bool(forKey: "drive.osm-context.v1")
+    @Published private(set) var streetStatus = "路网未启用"
+    @Published private(set) var currentRoad = ""
+    @Published private(set) var nextRoad = ""
+    private let streetSource = OpenStreetTiles()
+    private var streetTask: Task<Void, Never>?
+    private var requestedTiles: [StreetTile] = []
+    private var streetUpdated = Date.distantPast
+    private var alignedStreets: [StreetVectorTile.Road] = []
     @Published private(set) var simulating = false
     private let sdk = VGCDrivingSDK()
     private let permission = CLLocationManager()
@@ -80,6 +89,65 @@ final class CarDriveModel: NSObject, ObservableObject, CLLocationManagerDelegate
         sdk.onState = { [weak self] event in self?.sdkState(event) }
     }
     func connectDisplay(_ link: PhoneLink) { self.link = link }
+    func setStreetContext(_ enabled: Bool) {
+        guard streetsEnabled != enabled else { return }
+        streetsEnabled = enabled
+        UserDefaults.standard.set(enabled, forKey: "drive.osm-context.v1")
+        streetStatus = enabled ? "路线预览时准备周边路网" : "路网未启用"
+        if !enabled {
+            streetTask?.cancel(); streetTask = nil
+            requestedTiles = []; alignedStreets = []
+        } else if let origin = routePoints.first, phase == .preview {
+            prepareStreets(around: origin)
+        }
+    }
+    private func prepareStreets(around gao: CLLocationCoordinate2D) {
+        guard streetsEnabled, streetTask == nil, CLLocationCoordinate2DIsValid(gao) else { return }
+        // Tiles are WGS-84, but AMap route and pose share GCJ. Invert the vendor
+        // transform only to select a tile; use the same verified forward transform for all geometry.
+        var wgs = gao
+        for _ in 0..<2 {
+            let actual = sdk.alignStreet(wgs)
+            wgs.latitude += gao.latitude - actual.latitude
+            wgs.longitude += gao.longitude - actual.longitude
+        }
+        guard CLLocationCoordinate2DIsValid(wgs) else { return }
+        let wanted = StreetTile.nearby(wgs)
+        if wanted == requestedTiles && (!alignedStreets.isEmpty || Date().timeIntervalSince(streetUpdated) < 18) { return }
+        requestedTiles = wanted; streetUpdated = Date()
+        streetStatus = "准备附近真实道路…"
+        let source = streetSource
+        streetTask = Task { @MainActor [weak self] in
+            let roads = try? await source.load(wanted)
+            guard let self, !Task.isCancelled else { return }
+            self.streetTask = nil
+            guard self.streetsEnabled, self.requestedTiles == wanted else { return }
+            self.alignedStreets = (roads ?? []).map {
+                StreetVectorTile.Road(a: self.sdk.alignStreet($0.a), b: self.sdk.alignStreet($0.b))
+            }
+            self.streetStatus = self.alignedStreets.isEmpty ? "没有可用路网，暂时只显示路线" : "附近真实道路已加载"
+        }
+    }
+    private func visibleRoads(around origin: CLLocationCoordinate2D) -> [Street] {
+        guard streetsEnabled else { return [] }
+        let rad = (typicalCourse ?? 0) * .pi / 180
+        let look = Vec(x: sin(rad) * 45, y: -cos(rad) * 45)
+        var candidates: [(Double, Street)] = []
+        var seen: Set<String> = []
+        for edge in alignedStreets {
+            let a = Route.project(edge.a, from: origin), b = Route.project(edge.b, from: origin)
+            let d = b - a, l = d.length
+            guard l >= 7, a.x.isFinite, a.y.isFinite, b.x.isFinite, b.y.isFinite,
+                  max(abs(a.x),abs(a.y),abs(b.x),abs(b.y)) <= 1200 else { continue }
+            let t = min(1,max(0,(look-a).dot(d)/d.dot(d)))
+            let gap = (a + d*t - look).length
+            if gap > 175 { continue }
+            let first = "\(Int(a.x/4)),\(Int(a.y/4))", last = "\(Int(b.x/4)),\(Int(b.y/4))"
+            let token = first < last ? first+":"+last : last+":"+first
+            if seen.insert(token).inserted { candidates.append((gap-min(l,130)*0.23, .init(a:a,b:b))) }
+        }
+        return candidates.sorted { $0.0 < $1.0 }.prefix(12).map { $0.1 }
+    }
     func allowSDK() {
         UserDefaults.standard.set(true, forKey: "drive.amap-privacy.v1")
         consent = true
@@ -177,6 +245,7 @@ final class CarDriveModel: NSObject, ObservableObject, CLLocationManagerDelegate
         matcher = try? Route(mapped, suppliedTurns: [])
         if phase == .planning {
             phase = .preview
+            if let start = mapped.first { prepareStreets(around: start) }
             message = "汽车路线已规划，请预览后再开始。"
         } else if phase == .rerouting {
             phase = .navigating
@@ -199,6 +268,7 @@ final class CarDriveModel: NSObject, ObservableObject, CLLocationManagerDelegate
         generation = UUID()
         sdk.stop(); link?.endExternalCarDisplay()
         phase = .idle; routePoints = []; matcher = nil; simulating = false
+        currentRoad = ""; nextRoad = ""; remaining = 0
         message = "导航已停止，旧指引已清除。"
     }
     private func sdkState(_ event: String) {
@@ -226,6 +296,8 @@ final class CarDriveModel: NSObject, ObservableObject, CLLocationManagerDelegate
         guard let next = num("next"), next >= 0, let left = num("remaining"), left >= 0,
               let k = num("icon") else { link?.publishExternalCar(nil); return }
         remaining = Int(left)
+        currentRoad = data["currentRoad"] as? String ?? ""
+        nextRoad = data["road"] as? String ?? ""
         let turn: Turn
         switch Int(k) {
         case 2, 4: turn = .left
@@ -240,8 +312,12 @@ final class CarDriveModel: NSObject, ObservableObject, CLLocationManagerDelegate
         if let heading = num("heading"), heading >= 0, heading < 360,
            (speed ?? 0) >= 4 || typicalCourse == nil { typicalCourse = heading }
         var relative: [Vec] = [.init(x: 0, y: 0), .init(x: 0, y: 0)]
+        var streets: [Street] = []
         if let lat = num("lat"), let lon = num("lon") {
-            let pose = CLLocation(coordinate: .init(latitude: lat, longitude: lon), altitude: 0,
+            let gao = CLLocationCoordinate2D(latitude: lat, longitude: lon)
+            prepareStreets(around: gao)
+            streets = visibleRoads(around: gao)
+            let pose = CLLocation(coordinate: gao, altitude: 0,
                                   horizontalAccuracy: 8, verticalAccuracy: -1,
                                   course: typicalCourse ?? 0, speed: (speed ?? 0) / 3.6, timestamp: Date())
             if let geometry = matcher?.update(pose), geometry.points.count >= 2 { relative = geometry.points }
@@ -252,6 +328,6 @@ final class CarDriveModel: NSObject, ObservableObject, CLLocationManagerDelegate
         let total = matcher?.total ?? Double(max(1, remaining))
         link?.publishExternalCar(.init(points: relative, turn: turn, next: next, remaining: left,
                                       course: typicalCourse ?? 0, speed: speed,
-                                      progress: min(100, max(0, (1 - left / total) * 100)), streets: []))
+                                      progress: min(100, max(0, (1 - left / total) * 100)), streets: streets))
     }
 }
