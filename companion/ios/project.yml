@@ -15,12 +15,13 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.vicegrid.passport
         CODE_SIGN_STYLE: Automatic
+        SWIFT_OBJC_BRIDGING_HEADER: App/ViceGrid-Bridging.h
     info:
       path: Generated/Info.plist
       properties:
         CFBundleDisplayName: Vice Grid
         NSBluetoothAlwaysUsageDescription: Send your selected route to your nearby AI Passport.
-        NSLocationWhenInUseUsageDescription: Follow your selected route and show the next turn.
+        NSLocationWhenInUseUsageDescription: 定位用于规划汽车路线和提供导航指引。
         UIBackgroundModes:
           - location
           - bluetooth-central

@@ -26,6 +26,7 @@ final class PhoneLink: NSObject, ObservableObject, CBCentralManagerDelegate, CBP
     @Published private(set) var hasRoute = false
     @Published private(set) var ready = false
     @Published private(set) var demoRunning = false
+    @Published private(set) var externalCarActive = false
     @Published private(set) var demoStatus = "仅发送模拟路线，不读取 GPS。"
     private var demoAcknowledgedWrites = 0
     @Published private(set) var routeName = ""
@@ -110,6 +111,7 @@ final class PhoneLink: NSObject, ObservableObject, CBCentralManagerDelegate, CBP
         startRequest()
     }
     func start() {
+        guard !externalCarActive else { return }
         guard (hasRoute || activeDestination != nil), !routing, !demoRunning else { return }
         switch phoneGPS.authorizationStatus {
         case .notDetermined: phoneGPS.requestWhenInUseAuthorization()
@@ -223,7 +225,7 @@ final class PhoneLink: NSObject, ObservableObject, CBCentralManagerDelegate, CBP
     // This bench sends a synthetic right turn through the normal BLE path.
     // Silence exercises the Passport's own watchdog, rather than faking a clear.
     func runScreenDemo() {
-        guard ready, !routing, !demoRunning else { return }
+        guard ready, !routing, !demoRunning, !externalCarActive else { return }
         demoRunning = true
         demoAcknowledgedWrites = 0
         Task { @MainActor [weak self] in
@@ -414,6 +416,21 @@ final class PhoneLink: NSObject, ObservableObject, CBCentralManagerDelegate, CBP
         if demoRunning { demoAcknowledgedWrites += 1 }
         advance()
     }
+    func beginExternalCarDisplay() -> Bool {
+        guard !externalCarActive, !routing, !demoRunning else { return false }
+        externalCarActive = true
+        send(nil)
+        return true
+    }
+    func publishExternalCar(_ frame: Snapshot?) {
+        guard externalCarActive else { return }
+        send(frame)
+    }
+    func endExternalCarDisplay() {
+        guard externalCarActive else { return }
+        externalCarActive = false
+        send(nil)
+    }
     private func send(_ frame: Snapshot?) {
         latest = (Date(), frame)
         if frame == nil { pending.removeAll() }
@@ -439,20 +456,24 @@ final class PhoneLink: NSObject, ObservableObject, CBCentralManagerDelegate, CBP
 
 @main struct ViceGridApp: App {
     @StateObject private var link = PhoneLink()
+    @StateObject private var car = CarDriveModel()
     @State private var importing = false
     @State private var roadsFile = false
     var body: some Scene {
         WindowGroup {
             NavigationStack {
                 Form {
-                    DestinationPanel(link: link)
+                    CarDrivePanel(model: car)
+                    DisclosureGroup("试验性摩托算路（未配置服务）") {
+                        DestinationPanel(link: link)
+                    }.disabled(link.externalCarActive)
                     Section("1. Passport") {
                         Text(link.bluetooth)
                         Button("Connect nearby ViceGrid") { link.connect() }.disabled(link.ready || link.bluetooth == "Restarting Bluetooth…")
                     }
                     Section("屏幕联动测试") {
                         Button("发送模拟路线（约 14 秒）") { link.runScreenDemo() }
-                            .disabled(!link.ready || link.routing || link.demoRunning)
+                            .disabled(!link.ready || link.routing || link.demoRunning || link.externalCarActive)
                         Text(link.demoStatus).font(.caption)
                     }
                     DisclosureGroup("开发测试工具（可选）") {
@@ -477,6 +498,7 @@ final class PhoneLink: NSObject, ObservableObject, CBCentralManagerDelegate, CBP
                         Text("Hold UP to toggle PHONE mode. The Passport clears a stale route after 4.5 seconds. This follows an imported route; it does not reroute or check restrictions.")
                     }
                 }.navigationTitle("Vice Grid")
+                 .onAppear { car.connectDisplay(link) }
                  .fileImporter(isPresented: $importing, allowedContentTypes:
                     roadsFile ? [UTType(filenameExtension: "geojson") ?? .json, .json] :
                     [UTType(filenameExtension: "gpx") ?? .xml, .xml]) { result in

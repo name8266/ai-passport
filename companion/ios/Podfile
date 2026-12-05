@@ -1,0 +1,7 @@
+platform :ios, '17.0'
+target 'ViceGrid' do
+  use_frameworks! :linkage => :static
+  pod 'AMapFoundation', '1.9.5'
+  pod 'AMapNavi', '11.3.300'
+  pod 'AMapSearch', '9.8.1'
+end
