@@ -1,3 +1,4 @@
+#include "bond_store.h"
 #include "live_ble.h"
 #include "esp_log.h"
 #include "esp_timer.h"
@@ -13,7 +14,7 @@
 #include "services/gatt/ble_svc_gatt.h"
 #include <string.h>
 
-/* ESP-IDF NimBLE store implementation; CONFIG_BT_NIMBLE_NVS_PERSIST stays off. */
+/* Stock RAM store; persistence is isolated in ViceGrid’s own NVS namespace. */
 extern void ble_store_config_init(void);
 
 static const char *TAG = "vice_ble";
@@ -26,6 +27,7 @@ static uint8_t s_addr;
 static QueueHandle_t s_updates;
 static gta_live_receiver_t s_receiver;
 static bool s_connected;
+static bool s_logged_write;
 
 static uint32_t clock_ms(void) { return (uint32_t)(esp_timer_get_time() / 1000); }
 static void status(void)
@@ -43,6 +45,10 @@ static int rx_write(uint16_t conn, uint16_t attr, struct ble_gatt_access_ctxt *c
     gta_live_update_t out = {.connected = s_connected, .received = clock_ms(), .valid = true};
     int result = gta_live_decode(&s_receiver, buf, n, out.received, &out.frame);
     if (result < 0) return BLE_ATT_ERR_INVALID_ATTR_VALUE_LEN;
+    if (!s_logged_write) {
+        s_logged_write = true;
+        ESP_LOGI(TAG, "First encrypted navigation write accepted");
+    }
     if (result == 1) xQueueOverwrite(s_updates, &out);
     if (result == 2) status();
     return 0;
@@ -72,12 +78,16 @@ static void advertise(void)
     if (!rc) rc = ble_gap_adv_rsp_set_fields(&name);
     if (!rc) rc = ble_gap_adv_start(s_addr, NULL, BLE_HS_FOREVER, &params, gap_event, NULL);
     if (rc) ESP_LOGW(TAG, "advertise failed: %d", rc);
+    else ESP_LOGI(TAG, "Connectable advertising started");
 }
 static int gap_event(struct ble_gap_event *event, void *arg)
 {
     (void)arg;
     switch (event->type) {
     case BLE_GAP_EVENT_CONNECT:
+        ESP_LOGI(TAG, "GAP connect: status=%d handle=%u",
+                 event->connect.status, (unsigned)event->connect.conn_handle);
+        s_logged_write = false;
         s_connected = event->connect.status == 0;
         s_receiver.receiving = false;
         status();
@@ -100,6 +110,8 @@ static int gap_event(struct ble_gap_event *event, void *arg)
         break;
     }
     case BLE_GAP_EVENT_DISCONNECT:
+        ESP_LOGI(TAG, "GAP disconnect: reason=%d link_encrypted=%u",
+                 event->disconnect.reason, (unsigned)event->disconnect.conn.sec_state.encrypted);
         s_connected = false;
         s_receiver.receiving = false;
         status();
@@ -139,8 +151,8 @@ esp_err_t gta_ble_start(void)
     if (err != ESP_OK) goto fail;
     ble_svc_gap_init();
     ble_svc_gatt_init();
-    /* Central devices can negotiate encrypted pairing and reconnect during
-     * this boot. Keep keys only in RAM; no GPS history/settings are stored. */
+    /* Keep encrypted navigation pairing across reboots. Only bond material
+     * is saved in ViceGrid’s own namespace, not route or location data. */
     ble_hs_cfg.sm_io_cap = BLE_HS_IO_NO_INPUT_OUTPUT;
     ble_hs_cfg.sm_bonding = 1;
     ble_hs_cfg.sm_sc = 1;
@@ -158,6 +170,7 @@ esp_err_t gta_ble_start(void)
     ble_hs_cfg.sync_cb = on_sync;
     ble_hs_cfg.reset_cb = on_reset;
     ble_store_config_init();
+    vice_bond_store_init();
     nimble_port_freertos_init(host_task);
     return ESP_OK;
 fail:

@@ -1,5 +1,5 @@
 if(CONFIG_PASSPORT_GTA_NAV)
-    set(passport_sources "gta/main.c" "gta/nav_model.c" "gta/live_protocol.c" "gta/live_ble.c")
+    set(passport_sources "gta/main.c" "gta/nav_model.c" "gta/live_protocol.c" "gta/live_ble.c" "gta/bond_store.c" "gta/bond_codec.c")
     set(passport_includes "gta")
 else()
     set(passport_sources
