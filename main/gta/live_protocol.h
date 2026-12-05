@@ -43,3 +43,7 @@ bool gta_live_fresh(uint32_t received_ms, uint32_t now_ms);
 bool gta_project_live(gta_segment_t world, unsigned zoom, gta_segment_t *result);
 
 bool gta_live_marker(const gta_live_frame_t *frame, unsigned zoom, bool destination, gta_point_t *out);
+
+typedef struct { float cs, sn; } gta_live_view_t;
+gta_live_view_t gta_live_heading(unsigned course);
+gta_point_t gta_live_rotate(gta_point_t point, gta_live_view_t view);

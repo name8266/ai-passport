@@ -57,5 +57,13 @@ int main(void)
     assert(!gta_live_marker(&pinned, 1, true, &marker));
     pinned.next_m = 210;
     assert(!gta_live_marker(&pinned, 1, false, &marker));
-    puts("GTA phone frames, timeout, and rectangular viewport: PASS");
+    gta_point_t east = gta_live_rotate((gta_point_t){100,0},gta_live_heading(90));
+    gta_point_t north = gta_live_rotate((gta_point_t){0,-100},gta_live_heading(90));
+    assert(east.x == 0 && east.y == -100);
+    assert(north.x == -100 && north.y == 0);
+    pinned.next_m = 70;
+    pinned.course_deg = 90;
+    assert(gta_live_marker(&pinned, 1, false, &marker));
+    assert(marker.x == GTA_ANCHOR_X - 50 && marker.y == GTA_ANCHOR_Y);
+    puts("GTA encrypted frame model, stale clear, road viewport, junction markers and heading: PASS");
 }

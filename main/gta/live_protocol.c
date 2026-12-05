@@ -117,6 +117,17 @@ bool gta_project_live(gta_segment_t world, unsigned zoom, gta_segment_t *out)
 }
 
 
+gta_live_view_t gta_live_heading(unsigned course)
+{
+    const float rad = (course % 360U) * 0.0174532925199433f;
+    return (gta_live_view_t){cosf(rad), sinf(rad)};
+}
+gta_point_t gta_live_rotate(gta_point_t p, gta_live_view_t view)
+{
+    return (gta_point_t){(int16_t)lroundf(p.x * view.cs + p.y * view.sn),
+                         (int16_t)lroundf(-p.x * view.sn + p.y * view.cs)};
+}
+
 bool gta_live_marker(const gta_live_frame_t *frame, unsigned zoom, bool destination, gta_point_t *out)
 {
     if (!frame || !out || frame->count < 2 || frame->count > GTA_LIVE_MAX_POINTS) return false;
@@ -141,6 +152,7 @@ bool gta_live_marker(const gta_live_frame_t *frame, unsigned zoom, bool destinat
     /* Do not mistake the end of a truncated slice for the destination. */
     if (destination && fabsf(left) > 12.0f) return false;
     if (!destination && !reached) return false;
+    location = gta_live_rotate(location, gta_live_heading(frame->course_deg));
     const int scales[] = {45, 72, 110};
     int s = scales[zoom < 3 ? zoom : 2];
     int x = GTA_ANCHOR_X + location.x * s / 100, y = GTA_ANCHOR_Y + location.y * s / 100;

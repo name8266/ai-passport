@@ -96,8 +96,10 @@
     self.weakGPS = NO;
     self.lastPose = nil;
     self.lastPoseAt = 0;
+    self.manager.allowsBackgroundLocationUpdates = !simulated;
+    self.manager.pausesLocationUpdatesAutomatically = simulated;
     BOOL ok = simulated ? [self.manager startEmulatorNavi] : [self.manager startGPSNavi];
-    if (!ok) self.navigating = NO;
+    if (!ok) { self.navigating = NO; self.manager.allowsBackgroundLocationUpdates = NO; }
     return ok;
 #else
     (void)simulated; return NO;
@@ -116,6 +118,8 @@
     self.awaitingRoute = NO;
     self.navigating = NO;
     [self.manager stopNavi];
+    self.manager.allowsBackgroundLocationUpdates = NO;
+    self.manager.pausesLocationUpdatesAutomatically = YES;
     self.lastRouteKey = @"";
 #endif
 }

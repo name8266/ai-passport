@@ -93,14 +93,17 @@ static void draw_map(lv_event_t *event)
     if (s_link_mode) {
         if (!s_live_visible) return;
         const gta_live_frame_t *f = &s_live.frame;
+        const gta_live_view_t view = gta_live_heading(f->course_deg);
         for (unsigned j = 0; j < f->road_count; ++j) {
-            if (gta_project_live(f->roads[j], s_nav.zoom, &seg)) {
+            if (gta_project_live((gta_segment_t){gta_live_rotate(f->roads[j].a, view),
+                                                    gta_live_rotate(f->roads[j].b, view)}, s_nav.zoom, &seg)) {
                 line(layer, x, y, seg, 0xB5A4BF, 8);
                 line(layer, x, y, seg, 0x51435E, 4);
             }
         }
         for (unsigned j = 0; j + 1 < f->count; ++j) {
-            if (gta_project_live((gta_segment_t){f->points[j], f->points[j + 1]}, s_nav.zoom, &seg)) {
+            if (gta_project_live((gta_segment_t){gta_live_rotate(f->points[j], view),
+                                                    gta_live_rotate(f->points[j + 1], view)}, s_nav.zoom, &seg)) {
                 line(layer, x, y, seg, 0x36203F, 8);
                 line(layer, x, y, seg, 0xE23BE5, 5);
             }
@@ -118,16 +121,18 @@ static void draw_map(lv_event_t *event)
             line(layer, x, y, stem, 0x30213C, 4);
             line(layer, x, y, flag, 0x6FE7E2, 6);
         }
-        static const gta_point_t headings[] = {
-            {0,-10},{7,-7},{10,0},{7,7},{0,10},{-7,7},{-10,0},{-7,-7}
-        };
-        gta_point_t heading = headings[((f->course_deg + 22U) / 45U) % 8U];
+        /* The rider stays upright. The small arrow beneath N rotates to show map north. */
+        gta_point_t n = gta_live_rotate((gta_point_t){0,-8}, view);
+        gta_segment_t compass = {{218,104},{(int16_t)(218+n.x),(int16_t)(104+n.y)}};
+        line(layer,x,y,compass,0x30263D,7);
+        line(layer,x,y,compass,0x6FE7E2,3);
         gta_point_t c = {GTA_ANCHOR_X, GTA_ANCHOR_Y};
-        gta_point_t tip = {c.x + heading.x, c.y + heading.y};
-        line(layer,x,y,(gta_segment_t){{c.x - heading.y / 2 - heading.x / 2,
-             c.y + heading.x / 2 - heading.y / 2},tip},0xF5FAFF,3);
-        line(layer,x,y,(gta_segment_t){{c.x + heading.y / 2 - heading.x / 2,
-             c.y - heading.x / 2 - heading.y / 2},tip},0xF5FAFF,3);
+        gta_segment_t fork[] = {
+            {{(int16_t)(c.x-6),(int16_t)(c.y+5)},{c.x,(int16_t)(c.y-10)}},
+            {{(int16_t)(c.x+6),(int16_t)(c.y+5)},{c.x,(int16_t)(c.y-10)}}
+        };
+        for (unsigned i=0; i<2; ++i) line(layer,x,y,fork[i],0x2A1E3B,6);
+        for (unsigned i=0; i<2; ++i) line(layer,x,y,fork[i],0xF5FAFF,3);
         return; /* Never draw synthetic roads in phone mode. */
     }
     gta_snapshot_t shot = gta_snapshot(&s_nav);
