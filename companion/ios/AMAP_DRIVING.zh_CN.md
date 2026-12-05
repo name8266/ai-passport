@@ -1,3 +1,5 @@
+<p align="right"><strong>简体中文</strong> · <a href="AMAP_DRIVING.md">English</a></p>
+
 # 高德汽车导航试用
 
 普通 iOS Key：`com.vicegrid.passport`，通过 App 内高德汽车导航页输入，保存在本机钥匙串。不要把 Key 提交到仓库、发到聊天或放在构建日志。必须先阅读并同意 App 内高德 SDK 隐私说明；可在同一页撤回并清除本机 Key。

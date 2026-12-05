@@ -1,3 +1,5 @@
+<p align="right"><a href="AMAP_DRIVING.zh_CN.md">简体中文</a> · <strong>English</strong></p>
+
 # AMap driving navigation beta
 
 The ordinary iOS Key is bound to com.vicegrid.passport. Enter it only in Vice Grid on the iPhone. It is stored in the device’s Keychain, not the repository. The app requires explicit consent for the AMap SDK and provides a way to withdraw it or remove the local key.

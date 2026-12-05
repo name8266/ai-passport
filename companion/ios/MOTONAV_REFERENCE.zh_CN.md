@@ -1,3 +1,5 @@
+<p align="right"><strong>简体中文</strong> · <a href="MOTONAV_REFERENCE.md">English</a></p>
+
 # MotoNav 源码对照与 Passport 取舍
 
 参考版本：[公开镜像的 iOS 0.13.8 快照](https://github.com/feyakit/MotoNav/tree/3b37e44cc7b2e2fe72f7c8a134beb7e8f73383f8)。这里核对的是行为和接口，不搬运源码、素材、Key 或内部网页请求，不能代表作者未公开版本。

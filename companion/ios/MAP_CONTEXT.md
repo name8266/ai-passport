@@ -1,3 +1,5 @@
+<p align="right"><a href="MAP_CONTEXT.zh_CN.md">简体中文</a> · <strong>English</strong></p>
+
 # Local street context
 
 Influenced by [MotoNav's route and tile coverage flow](https://github.com/feyakit/MotoNav/blob/3b37e44cc7b2e2fe72f7c8a134beb7e8f73383f8/ios/MotoNav/MapFeeder.swift#L118-L195). The iPhone prepares initial street data during preview, updates tile coverage as the vehicle moves, and limits its in-memory cache. The Passport draws at most twelve nearby road segments with route and junction symbols rather than copying the reference project's raster pipeline. Street names appear on the iPhone. If the tile is unavailable, no false streets are drawn.

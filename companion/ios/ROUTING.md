@@ -1,3 +1,5 @@
+<p align="right"><a href="ROUTING.zh_CN.md">简体中文</a> · <strong>English</strong></p>
+
 # Destination-first routing development
 
 The test app has a destination selection, route preview, and explicit navigation start. GPX is a development fixture, not a normal workflow. A phone-side matcher can reject weak and stale fixes, clear old cues, and request one reroute after consistent deviation.
