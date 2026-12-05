@@ -149,7 +149,7 @@
 - (void)emitRoute:(AMapNaviDriveManager *)manager {
     AMapNaviRoute *route = manager.naviRoute;
     if (!route) return;
-    NSString *key = [NSString stringWithFormat:@"%ld:%@:%ld", (long)manager.naviRouteID, route.routeUID, (long)route.routeLength];
+    NSString *key = [NSString stringWithFormat:@"%ld:%lu:%ld", (long)manager.naviRouteID, (unsigned long)route.routeUID, (long)route.routeLength];
     if ([self.lastRouteKey isEqualToString:key]) return;
     self.lastRouteKey = key;
     NSMutableArray *points = [NSMutableArray array];
@@ -164,8 +164,8 @@
     if (self.awaitingRoute || self.navigating) [self emitRoute:m];
     self.awaitingRoute = NO;
 }
-- (void)driveManager:(AMapNaviDriveManager *)m onCalculateRouteFailure:(NSError *)error {
-    (void)m; self.awaitingRoute = NO; [self emitState:[NSString stringWithFormat:@"routeError:%ld", (long)error.code]];
+- (void)driveManager:(AMapNaviDriveManager *)m onCalculateRouteFailure:(NSError *)error routePlanType:(AMapNaviRoutePlanType)type {
+    (void)m; (void)type; self.awaitingRoute = NO; [self emitState:[NSString stringWithFormat:@"routeError:%ld", (long)error.code]];
 }
 - (void)driveManager:(AMapNaviDriveManager *)m error:(NSError *)error {
     (void)m; [self emitState:[NSString stringWithFormat:@"sdkError:%ld", (long)error.code]];
