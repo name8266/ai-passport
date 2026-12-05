@@ -10,6 +10,9 @@ final class PhoneLink: NSObject, ObservableObject, CBCentralManagerDelegate, CBP
     @Published private(set) var routing = false
     @Published private(set) var hasRoute = false
     @Published private(set) var ready = false
+    @Published private(set) var demoRunning = false
+    @Published private(set) var demoStatus = "仅发送模拟路线，不读取 GPS。"
+    private var demoAcknowledgedWrites = 0
     @Published private(set) var routeName = ""
     @Published private(set) var overview: [CLLocationCoordinate2D] = []
     @Published private(set) var mapPosition: MapCameraPosition = .automatic
@@ -74,7 +77,7 @@ final class PhoneLink: NSObject, ObservableObject, CBCentralManagerDelegate, CBP
         } catch { streetStatus = "Could not open road GeoJSON" }
     }
     func start() {
-        guard hasRoute, !routing else { return }
+        guard hasRoute, !routing, !demoRunning else { return }
         switch phoneGPS.authorizationStatus {
         case .notDetermined: phoneGPS.requestWhenInUseAuthorization()
         case .authorizedWhenInUse, .authorizedAlways: beginGPS()
@@ -113,6 +116,49 @@ final class PhoneLink: NSObject, ObservableObject, CBCentralManagerDelegate, CBP
     func locationManager(_ manager: CLLocationManager, didFailWithError error: Error) {
         gps = "GPS unavailable"
         send(nil)
+    }
+    // This bench sends a synthetic right turn through the normal BLE path.
+    // Silence exercises the Passport's own watchdog, rather than faking a clear.
+    func runScreenDemo() {
+        guard ready, !routing, !demoRunning else { return }
+        demoRunning = true
+        demoAcknowledgedWrites = 0
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer { self.demoRunning = false }
+            for distance in [160.0, 120.0, 80.0] {
+                guard self.ready else { self.demoStatus = "演示中断：蓝牙已断开。"; return }
+                self.demoStatus = "模拟右转：\(Int(distance)) 米"
+                self.send(self.demoFrame(distance: distance))
+                try? await Task.sleep(nanoseconds: 1_600_000_000)
+            }
+            guard self.ready else { self.demoStatus = "演示中断：蓝牙已断开。"; return }
+            self.demoStatus = "暂停 6 秒：请看 Passport 是否清掉旧箭头。"
+            try? await Task.sleep(nanoseconds: 6_000_000_000)
+            guard self.ready else { self.demoStatus = "演示中断：蓝牙已断开。"; return }
+            self.demoStatus = "恢复信号：请看是否重新显示右转 55 米。"
+            self.send(self.demoFrame(distance: 55))
+            try? await Task.sleep(nanoseconds: 2_400_000_000)
+            guard self.ready else { self.demoStatus = "演示中断：蓝牙已断开。"; return }
+            self.send(nil)
+            try? await Task.sleep(nanoseconds: 700_000_000)
+            self.demoStatus = self.ready
+                ? "演示结束；\(self.demoAcknowledgedWrites) 次蓝牙写入获确认。另请确认实体屏的变化。"
+                : "演示结束前蓝牙断开。"
+        }
+    }
+    private func demoFrame(distance: Double) -> Snapshot {
+        let corner = -distance
+        return .init(points: [.init(x: 0, y: 0), .init(x: 0, y: corner),
+                              .init(x: 90, y: corner), .init(x: 90, y: corner - 58)],
+                     turn: .right, next: distance, remaining: distance + 148, course: 0,
+                     speed: 36, progress: (180 - distance) / 2,
+                     streets: [
+                        .init(a: .init(x: -115, y: -45), b: .init(x: 114, y: -45)),
+                        .init(a: .init(x: -115, y: corner), b: .init(x: 114, y: corner)),
+                        .init(a: .init(x: 0, y: -210), b: .init(x: 0, y: 130)),
+                        .init(a: .init(x: 75, y: -210), b: .init(x: 75, y: 130))
+                     ])
     }
     private func setBluetooth(_ phase: BluetoothPhase, text: String,
                               timeout: TimeInterval? = nil, timeoutText: String = "") {
@@ -262,6 +308,7 @@ final class PhoneLink: NSObject, ObservableObject, CBCentralManagerDelegate, CBP
             return
         }
         if bluetoothPhase == .pairing { setBluetooth(.ready, text: "Passport connected securely") }
+        if demoRunning { demoAcknowledgedWrites += 1 }
         advance()
     }
     private func send(_ frame: Snapshot?) {
@@ -299,6 +346,11 @@ final class PhoneLink: NSObject, ObservableObject, CBCentralManagerDelegate, CBP
                         Text(link.bluetooth)
                         Button("Connect nearby ViceGrid") { link.connect() }.disabled(link.ready || link.bluetooth == "Restarting Bluetooth…")
                     }
+                    Section("屏幕联动测试") {
+                        Button("发送模拟路线（约 14 秒）") { link.runScreenDemo() }
+                            .disabled(!link.ready || link.routing || link.demoRunning)
+                        Text(link.demoStatus).font(.caption)
+                    }
                     Section("2. Route") {
                         Text(link.routeName.isEmpty ? "Choose a GPX track or route." : link.routeName)
                         Button("Import GPX") { roadsFile = false; importing = true }
@@ -315,7 +367,7 @@ final class PhoneLink: NSObject, ObservableObject, CBCentralManagerDelegate, CBP
                             .frame(height: 165)
                         }
                         if link.routing { Button("Stop navigation", role: .destructive) { link.stop() } }
-                        else { Button("Start GPS guidance") { link.startRequest() }.disabled(!link.hasRoute) }
+                        else { Button("Start GPS guidance") { link.startRequest() }.disabled(!link.hasRoute || link.demoRunning) }
                     }
                     Section("On the device") {
                         Text("Hold UP to toggle PHONE mode. The Passport clears a stale route after 4.5 seconds. This follows an imported route; it does not reroute or check restrictions.")
