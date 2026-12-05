@@ -7,6 +7,9 @@ import UniformTypeIdentifiers
 final class PhoneLink: NSObject, ObservableObject, CBCentralManagerDelegate, CBPeripheralDelegate, CLLocationManagerDelegate {
     @Published private(set) var gps = "请选择目的地"
     @Published private(set) var overviewRevision = UUID()
+    @Published private(set) var onlinePreviewReady = false
+    @Published private(set) var onlinePreviewMeters: Double?
+    private var planningPreview = false
     private var activeDestination: RideDestination?
     private var deviation = RideDeviationGate()
     private var onlineTask: Task<Void, Never>?
@@ -17,6 +20,7 @@ final class PhoneLink: NSObject, ObservableObject, CBCentralManagerDelegate, CBP
         return RidePlanner(provider: provider)
     }()
     var hasOnlineRouter: Bool { planner != nil }
+    var hasSelectedOnlineDestination: Bool { activeDestination != nil }
     @Published private(set) var bluetooth = "Bluetooth starting"
     @Published private(set) var routing = false
     @Published private(set) var hasRoute = false
@@ -88,12 +92,21 @@ final class PhoneLink: NSObject, ObservableObject, CBCentralManagerDelegate, CBP
             streetStatus = "Road context loaded (local file)"
         } catch { streetStatus = "Could not open road GeoJSON" }
     }
-    func startOnline(_ destination: RideDestination) {
+    func planOnline(_ destination: RideDestination) {
         guard !routing, !demoRunning, planner != nil else { return }
         route = nil; overview = []; hasRoute = false
+        onlinePreviewReady = false; onlinePreviewMeters = nil
+        planningPreview = true
         activeDestination = destination
         deviation = RideDeviationGate()
         routeName = destination.name
+        startRequest()
+    }
+    func startPlannedNavigation() {
+        guard activeDestination != nil, onlinePreviewReady, hasRoute, !routing, !demoRunning else { return }
+        onlinePreviewReady = false
+        planningPreview = false
+        deviation = RideDeviationGate()
         startRequest()
     }
     func start() {
@@ -106,8 +119,8 @@ final class PhoneLink: NSObject, ObservableObject, CBCentralManagerDelegate, CBP
     }
     private func beginGPS() {
         routing = true; gps = "Waiting for GPS"
-        phoneGPS.allowsBackgroundLocationUpdates = true
-        phoneGPS.showsBackgroundLocationIndicator = true
+        phoneGPS.allowsBackgroundLocationUpdates = !planningPreview
+        phoneGPS.showsBackgroundLocationIndicator = !planningPreview
         phoneGPS.startUpdatingLocation()
     }
     func stop() {
@@ -115,6 +128,7 @@ final class PhoneLink: NSObject, ObservableObject, CBCentralManagerDelegate, CBP
         onlineTask?.cancel()
         onlineTask = nil
         routeGeneration = UUID()
+        planningPreview = false; onlinePreviewReady = false; onlinePreviewMeters = nil
         if activeDestination != nil { route = nil; overview = []; hasRoute = false }
         activeDestination = nil
         phoneGPS.stopUpdatingLocation()
@@ -182,7 +196,17 @@ final class PhoneLink: NSObject, ObservableObject, CBCentralManagerDelegate, CBP
                 self.overview = coordinates
                 self.overviewRevision = UUID()
                 self.hasRoute = true
-                self.gps = "路线已更新，等待最新定位。"
+                if self.planningPreview {
+                    self.planningPreview = false
+                    self.routing = false
+                    self.onlinePreviewReady = true
+                    self.onlinePreviewMeters = answer.distanceMeters
+                    self.phoneGPS.stopUpdatingLocation()
+                    self.phoneGPS.allowsBackgroundLocationUpdates = false
+                    self.gps = "路线已规划，请看一眼再开始。"
+                } else {
+                    self.gps = "路线已更新，等待最新定位。"
+                }
             } catch is CancellationError {
                 return
             } catch {
@@ -447,7 +471,7 @@ final class PhoneLink: NSObject, ObservableObject, CBCentralManagerDelegate, CBP
                             .frame(height: 165)
                         }
                         if link.routing { Button("Stop navigation", role: .destructive) { link.stop() } }
-                        else { Button("Start GPS guidance") { link.startRequest() }.disabled(!link.hasRoute || link.demoRunning) }
+                        else { Button("Start GPS guidance") { link.startRequest() }.disabled(!link.hasRoute || link.demoRunning || link.hasSelectedOnlineDestination) }
                     }
                     Section("On the device") {
                         Text("Hold UP to toggle PHONE mode. The Passport clears a stale route after 4.5 seconds. This follows an imported route; it does not reroute or check restrictions.")
@@ -501,12 +525,25 @@ private struct DestinationPanel: View {
             if let chosen {
                 Text("目的地：\(chosen.name ?? "已选地点")")
                 if link.routing {
-                    Button("停止导航", role: .destructive) { link.stop() }
+                    Button("取消或停止", role: .destructive) { link.stop() }
+                } else if link.onlinePreviewReady {
+                    if let meters = link.onlinePreviewMeters {
+                        Text("路线距离：\((meters / 1_000).formatted(.number.precision(.fractionLength(1)))) 公里")
+                            .font(.caption)
+                    }
+                    Map(initialPosition: .automatic, interactionModes: [.pan, .zoom]) {
+                        MapPolyline(coordinates: link.overview).stroke(.purple, lineWidth: 4)
+                    }
+                    .id(link.overviewRevision)
+                    .frame(height: 195)
+                    Button("开始摩托导航") { link.startPlannedNavigation() }
+                        .disabled(link.demoRunning)
+                    Button("取消这条路线") { link.stop() }
                 } else {
-                    Button("开始摩托导航") {
+                    Button("规划摩托路线") {
                         let p = chosen.placemark.coordinate
-                        link.startOnline(.init(name: chosen.name ?? "已选地点",
-                                               coordinate: .init(lat: p.latitude, lon: p.longitude)))
+                        link.planOnline(.init(name: chosen.name ?? "已选地点",
+                                              coordinate: .init(lat: p.latitude, lon: p.longitude)))
                     }
                     .disabled(!link.hasOnlineRouter || link.demoRunning)
                 }
@@ -520,6 +557,7 @@ private struct DestinationPanel: View {
         guard !searching, !link.routing else { return }
         let name = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !name.isEmpty else { return }
+        if link.onlinePreviewReady { link.stop() }
         searching = true; matches = []; chosen = nil; searchMessage = ""
         Task { @MainActor in
             defer { searching = false }
