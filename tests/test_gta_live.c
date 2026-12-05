@@ -46,5 +46,16 @@ int main(void)
     assert(seg.a.x == 4 && seg.a.y < 28 && seg.b.x < 35);
     assert(gta_project_live((gta_segment_t){{94, 55}, {210, 160}}, 2, &seg));
     assert(seg.b.x == GTA_MAP_W - 5 && seg.a.y > GTA_ANCHOR_Y);
+    gta_live_frame_t pinned = {.count=3, .turn=GTA_RIGHT, .next_m=70, .remaining_m=125,
+                               .points={{0,0},{0,-70},{55,-70}}};
+    gta_point_t marker;
+    assert(gta_live_marker(&pinned, 1, false, &marker));
+    assert(marker.x == GTA_ANCHOR_X && marker.y == GTA_ANCHOR_Y - 50);
+    assert(gta_live_marker(&pinned, 1, true, &marker));
+    assert(marker.x == GTA_ANCHOR_X + 39);
+    pinned.remaining_m = 350;
+    assert(!gta_live_marker(&pinned, 1, true, &marker));
+    pinned.next_m = 210;
+    assert(!gta_live_marker(&pinned, 1, false, &marker));
     puts("GTA phone frames, timeout, and rectangular viewport: PASS");
 }

@@ -1,4 +1,5 @@
 #include "live_protocol.h"
+#include <math.h>
 
 static unsigned u16le(const uint8_t *p) { return (unsigned)p[0] | ((unsigned)p[1] << 8); }
 static int16_t i16le(const uint8_t *p)
@@ -113,4 +114,37 @@ bool gta_project_live(gta_segment_t world, unsigned zoom, gta_segment_t *out)
         else { x1 = x; y1 = y; }
     }
     return false;
+}
+
+
+bool gta_live_marker(const gta_live_frame_t *frame, unsigned zoom, bool destination, gta_point_t *out)
+{
+    if (!frame || !out || frame->count < 2 || frame->count > GTA_LIVE_MAX_POINTS) return false;
+    if (!destination && (frame->turn != GTA_LEFT && frame->turn != GTA_RIGHT)) return false;
+    if (!destination && (frame->next_m < 6 || frame->next_m > 230)) return false;
+    const float target = destination ? frame->remaining_m : frame->next_m;
+    if (destination && (target < 12 || target > 320)) return false;
+    float left = target;
+    gta_point_t location = frame->points[frame->count - 1];
+    bool reached = false;
+    for (unsigned i = 1; i < frame->count; ++i) {
+        gta_point_t a = frame->points[i - 1], b = frame->points[i];
+        float dx = b.x - a.x, dy = b.y - a.y, len = sqrtf(dx * dx + dy * dy);
+        if (len < 0.1f) continue;
+        if (left <= len) {
+            if (!destination) location = (gta_point_t){(int16_t)lroundf(a.x + dx * left / len), (int16_t)lroundf(a.y + dy * left / len)};
+            reached = true;
+            if (!destination) break;
+        }
+        left -= len;
+    }
+    /* Do not mistake the end of a truncated slice for the destination. */
+    if (destination && fabsf(left) > 12.0f) return false;
+    if (!destination && !reached) return false;
+    const int scales[] = {45, 72, 110};
+    int s = scales[zoom < 3 ? zoom : 2];
+    int x = GTA_ANCHOR_X + location.x * s / 100, y = GTA_ANCHOR_Y + location.y * s / 100;
+    if (x < 12 || x > GTA_MAP_W - 13 || y < 63 || y > GTA_MAP_H - 44) return false;
+    *out = (gta_point_t){(int16_t)x, (int16_t)y};
+    return true;
 }

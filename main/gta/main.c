@@ -105,6 +105,19 @@ static void draw_map(lv_event_t *event)
                 line(layer, x, y, seg, 0xE23BE5, 5);
             }
         }
+        gta_point_t pin;
+        if (gta_live_marker(f, s_nav.zoom, false, &pin)) {
+            gta_segment_t dot = {{pin.x, (int16_t)(pin.y - 1)}, {pin.x, (int16_t)(pin.y + 1)}};
+            line(layer, x, y, dot, 0x30213C, 12);
+            line(layer, x, y, dot, 0xFFD162, 8);
+            line(layer, x, y, dot, 0xFFFFFF, 3);
+        }
+        if (gta_live_marker(f, s_nav.zoom, true, &pin)) {
+            gta_segment_t stem = {{pin.x, (int16_t)(pin.y + 4)}, {pin.x, (int16_t)(pin.y - 9)}};
+            gta_segment_t flag = {{pin.x, (int16_t)(pin.y - 8)}, {(int16_t)(pin.x + 9), (int16_t)(pin.y - 8)}};
+            line(layer, x, y, stem, 0x30213C, 4);
+            line(layer, x, y, flag, 0x6FE7E2, 6);
+        }
         static const gta_point_t headings[] = {
             {0,-10},{7,-7},{10,0},{7,7},{0,10},{-7,7},{-10,0},{-7,-7}
         };
