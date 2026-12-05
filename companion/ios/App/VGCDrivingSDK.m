@@ -171,9 +171,10 @@
     dispatch_async(dispatch_get_main_queue(), ^{ if(self.onRoute) self.onRoute(result, meters); });
 }
 - (void)driveManager:(AMapNaviDriveManager *)m onCalculateRouteSuccessWithType:(AMapNaviRoutePlanType)type {
-    (void)type;
     if (self.awaitingRoute || self.navigating) [self emitRoute:m];
     self.awaitingRoute = NO;
+    // The SDK can succeed without replacing geometry, for example after a short deviation.
+    if (self.navigating && (NSInteger)type == 2 && m.naviRoute) [self emitState:@"rerouteReady"];
 }
 - (void)driveManager:(AMapNaviDriveManager *)m onCalculateRouteFailure:(NSError *)error routePlanType:(AMapNaviRoutePlanType)type {
     (void)m; (void)type; self.awaitingRoute = NO; [self emitState:[NSString stringWithFormat:@"routeError:%ld", (long)error.code]];
@@ -200,10 +201,14 @@
 }
 - (void)driveManager:(AMapNaviDriveManager *)m updateNaviInfo:(AMapNaviInfo *)info {
     if(!info || !self.navigating || self.weakGPS) return;
+    NSDictionary *pose = self.lastPose;
+    if (!pose || CACurrentMediaTime() - self.lastPoseAt >= 3.5) {
+        [self emitState:@"staleGPS"]; return;
+    }
     [self emitRoute:m];
     NSMutableDictionary *frame = [@{@"icon":@(info.iconType), @"next":@(info.segmentRemainDistance),
         @"remaining":@(info.routeRemainDistance), @"road":info.nextRoadName ?: @"", @"currentRoad":info.currentRoadName ?: @""} mutableCopy];
-    if (self.lastPose && CACurrentMediaTime()-self.lastPoseAt < 3.5) [frame addEntriesFromDictionary:self.lastPose];
+    [frame addEntriesFromDictionary:pose];
     NSDictionary *value = [frame copy];
     dispatch_async(dispatch_get_main_queue(), ^{ if(self.navigating && self.onGuidance) self.onGuidance(value); });
 }

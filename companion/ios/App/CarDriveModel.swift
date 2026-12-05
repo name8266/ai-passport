@@ -276,8 +276,11 @@ final class CarDriveModel: NSObject, ObservableObject, CLLocationManagerDelegate
             phase = .rerouting
             message = "偏航：高德正在重算汽车路线。"
             link?.publishExternalCar(nil)
-        } else if event == "weakGPS" && driving {
-            message = "GPS 弱，副屏旧指引已清除。"
+        } else if event == "rerouteReady" && phase == .rerouting {
+            phase = .navigating
+            message = "高德已重算路线，等待新指引。"
+        } else if (event == "weakGPS" || event == "staleGPS") && driving {
+            message = "GPS 弱或已过期，副屏旧指引已清除。"
             link?.publishExternalCar(nil)
         } else if event == "arrival" || event == "simulationEnd" {
             let label = event == "arrival" ? "已到达目的地。" : "高德模拟导航结束。"
