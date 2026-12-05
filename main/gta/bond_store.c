@@ -43,7 +43,7 @@ static QueueHandle_t s_jobs;
 enum { MAX_CHANGES = VG_BOND_MAX_RECORDS * 2 };
 static vg_bond_change_t s_changes[MAX_CHANGES];
 static size_t s_change_count;
-static bool s_change_overflow;
+static bool s_change_overflow, s_snapshot_loaded;
 
 static int append_record(int type, union ble_store_value *value, void *cookie)
 {
@@ -77,6 +77,8 @@ static int commit(void *unused, const vg_bond_job_t *job)
     err = nvs_set_blob(h, BLOB_KEY, job->bytes, job->size);
     if (err == ESP_OK) err = nvs_commit(h);
     nvs_close(h);
+    if (err == ESP_OK)
+        ESP_LOGI(TAG, "Bond snapshot committed: pairs=%u", (unsigned)job->bytes[5] / 2);
     return err;
 }
 
@@ -118,6 +120,8 @@ static void flush_snapshot(struct ble_npl_event *event)
     }
     s_job.size = vg_bond_encode(s_next.records, s_next.count, s_job.bytes, sizeof(s_job.bytes));
     if (!s_job.size) goto out;
+    ESP_LOGI(TAG, "Bond snapshot prepared: security_records=%u coherent_pairs=%u",
+             (unsigned)s_observed.count, (unsigned)s_next.count / 2);
     if (xQueueOverwrite(s_jobs, &s_job) == pdTRUE)
         s_stable = s_next;
 out:
@@ -205,15 +209,17 @@ static int replay_record(const vg_bond_record_t *r)
 #if MYNEWT_VAL(BLE_STORE_MAX_BONDS)
     v->bond_count = r->bond_count;
 #endif
-    return s_ram_write(r->kind, &value);
+    /* In this lifecycle NimBLE already ran its stock restore-IRKs pass,
+     * so use the public peer helper to restore each IRK to the controller
+     * resolving list. The stock write callback is still installed here. */
+    return r->kind == BLE_STORE_OBJ_TYPE_PEER_SEC ? ble_store_write_peer_sec(v)
+                                                   : s_ram_write(r->kind, &value);
 }
 
-void vice_bond_store_init(void)
+static void load_snapshot_once(void)
 {
-    s_ram_read = ble_hs_cfg.store_read_cb;
-    s_ram_write = ble_hs_cfg.store_write_cb;
-    s_ram_delete = ble_hs_cfg.store_delete_cb;
-    if (!s_ram_read || !s_ram_write || !s_ram_delete) return;
+    if (s_snapshot_loaded) return;
+    s_snapshot_loaded = true;
     nvs_handle_t h;
     esp_err_t err = nvs_open(NAMESPACE, NVS_READONLY, &h);
     if (err == ESP_OK) {
@@ -226,23 +232,7 @@ void vice_bond_store_init(void)
                 memset(&s_stable, 0, sizeof(s_stable));
                 ESP_LOGW(TAG, "Stored bond snapshot ignored: invalid, incomplete or unsupported");
             }
-            else {
-                restore_order(&s_stable);
-                for (size_t i = 0; i < s_stable.count; ++i) {
-                    if (!replay_record(&s_stable.records[i])) continue;
-                    /* Never advertise a partly reconstructed store after a replay failure.
-                     * Keep the last persisted snapshot for a later retry/review. */
-                    while (i) {
-                        const vg_bond_record_t *r = &s_stable.records[--i];
-                        union ble_store_key key = {0};
-                        key.sec.peer_addr.type = r->addr_type;
-                        memcpy(key.sec.peer_addr.val, r->addr, sizeof(r->addr));
-                        (void)s_ram_delete(r->kind, &key);
-                    }
-                    ESP_LOGW(TAG, "Bond replay failed; restored entries were removed from RAM");
-                    break;
-                }
-            }
+
         } else if (err != ESP_ERR_NVS_NOT_FOUND) {
             ESP_LOGW(TAG, "Stored bond snapshot unavailable: 0x%x", (unsigned)err);
         }
@@ -250,14 +240,73 @@ void vice_bond_store_init(void)
         ESP_LOGW(TAG, "Bond namespace not readable: 0x%x", (unsigned)err);
     }
     memset(&s_job, 0, sizeof(s_job));
-    s_jobs = xQueueCreate(1, sizeof(vg_bond_job_t));
-    if (!s_jobs || xTaskCreate(save_worker, "vice_bond", 3584, NULL, 2, NULL) != pdPASS) {
-        if (s_jobs) vQueueDelete(s_jobs);
-        s_jobs = NULL;
-        ESP_LOGW(TAG, "Bond writer unavailable; retaining RAM pairing");
+    ESP_LOGI(TAG, "Bond snapshot loaded: pairs=%u", (unsigned)s_stable.count / 2);
+}
+
+static void restore_snapshot(void)
+{
+    restore_order(&s_stable);
+    unsigned controller_irk = 0;
+    for (size_t i = 0; i < s_stable.count; ++i) {
+        const vg_bond_record_t *r = &s_stable.records[i];
+        int rc = replay_record(r);
+        if (!rc) {
+            if (r->kind == VG_BOND_PEER && (r->flags & VG_BOND_IRK))
+                ++controller_irk;
+            continue;
+        }
+        /* A controller IRK update can fail after a successful RAM store.
+         * Remove the failing entry and all already loaded security records;
+         * do not invalidate the previous durable image on this failure. */
+        for (size_t j = 0; j <= i; ++j) {
+            const vg_bond_record_t *held = &s_stable.records[j];
+            union ble_store_key key = {0};
+            key.sec.peer_addr.type = held->addr_type;
+            memcpy(key.sec.peer_addr.val, held->addr, sizeof(held->addr));
+            (void)s_ram_delete(held->kind, &key);
+        }
+        ESP_LOGW(TAG, "Bond replay failed: status=%d; no partial security records retained", rc);
         return;
     }
-    ble_npl_event_init(&s_flush_event, flush_snapshot, NULL);
+    ESP_LOGI(TAG, "Bond restore complete: pairs=%u controller_irks=%u",
+             (unsigned)s_stable.count / 2, controller_irk);
+}
+
+void vice_bond_store_on_sync(void)
+{
+    /* ESP-IDF 5.5.3 dynamic-store privacy bringup reinitializes the stock
+     * callbacks and clears RAM. Attach here, not before nimble_port_run().
+     * If a future IDF preserves the callbacks across sync, its stock IRK
+     * restore has already run and the live RAM store should not be replayed. */
+    if (ble_hs_cfg.store_write_cb == write_and_schedule &&
+        ble_hs_cfg.store_delete_cb == delete_and_schedule) {
+        ESP_LOGI(TAG, "Bond hooks already attached after host sync");
+        return;
+    }
+    s_ram_read = ble_hs_cfg.store_read_cb;
+    s_ram_write = ble_hs_cfg.store_write_cb;
+    s_ram_delete = ble_hs_cfg.store_delete_cb;
+    if (!s_ram_read || !s_ram_write || !s_ram_delete ||
+        s_ram_write == write_and_schedule || s_ram_delete == delete_and_schedule) {
+        ESP_LOGW(TAG, "Bond hooks could not attach to initialized RAM store");
+        return;
+    }
+    load_snapshot_once();
+    restore_snapshot();
+    if (!s_jobs) {
+        s_jobs = xQueueCreate(1, sizeof(vg_bond_job_t));
+        if (!s_jobs || xTaskCreate(save_worker, "vice_bond", 3584, NULL, 2, NULL) != pdPASS) {
+            if (s_jobs) vQueueDelete(s_jobs);
+            s_jobs = NULL;
+            ESP_LOGW(TAG, "Bond writer unavailable; retaining current RAM pairing");
+            return;
+        }
+        ble_npl_event_init(&s_flush_event, flush_snapshot, NULL);
+    }
+    memset(s_changes, 0, sizeof(s_changes));
+    s_change_count = 0;
+    s_change_overflow = false;
     ble_hs_cfg.store_write_cb = write_and_schedule;
     ble_hs_cfg.store_delete_cb = delete_and_schedule;
+    ESP_LOGI(TAG, "Bond hooks attached after host sync");
 }

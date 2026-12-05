@@ -37,6 +37,7 @@ struct CarPlace: Identifiable {
     let longitude: Double
 }
 
+@MainActor
 final class CarDriveModel: NSObject, ObservableObject, CLLocationManagerDelegate {
     enum Phase: Equatable { case idle, waitingGPS, planning, preview, navigating, rerouting }
     @Published private(set) var phase: Phase = .idle
@@ -45,20 +46,28 @@ final class CarDriveModel: NSObject, ObservableObject, CLLocationManagerDelegate
     @Published private(set) var message = "输入城市和目的地"
     @Published private(set) var routePoints: [CLLocationCoordinate2D] = []
     @Published private(set) var remaining = 0
+    @Published private(set) var livePresentation: Snapshot?
+    private var presentationWatchdog: Timer?
+    private var presentationAt: TimeInterval = 0
+    private var simulationForeground = true
+    private var awaitingSimulationResume = false
     @Published private(set) var consent = UserDefaults.standard.bool(forKey: "drive.amap-privacy.v1")
     @Published private(set) var hasKey = DriveKey.read() != nil
     @Published private(set) var busySearch = false
     @Published private(set) var streetsEnabled = UserDefaults.standard.bool(forKey: "drive.osm-context.v1")
-    @Published private(set) var streetStatus = "路网未启用"
+    @Published private(set) var streetStatus = "周边地图未启用"
+    @Published private(set) var nearbyMapNames: [String] = []
     @Published private(set) var currentRoad = ""
     @Published private(set) var nextRoad = ""
     private let streetSource = OpenStreetTiles()
     private var streetTask: Task<Void, Never>?
     private var requestedTiles: [StreetTile] = []
     private var streetUpdated = Date.distantPast
+    private var alignedContext = StreetVectorTile.Context(areas: [], landmarks: [])
     private var alignedStreets: [StreetVectorTile.Road] = []
     @Published private(set) var simulating = false
     private let sdk = VGCDrivingSDK()
+    private let liveActivity = NavigationActivityCoordinator()
     private let permission = CLLocationManager()
     private weak var link: PhoneLink?
     private var matcher: Route?
@@ -93,10 +102,11 @@ final class CarDriveModel: NSObject, ObservableObject, CLLocationManagerDelegate
         guard streetsEnabled != enabled else { return }
         streetsEnabled = enabled
         UserDefaults.standard.set(enabled, forKey: "drive.osm-context.v1")
-        streetStatus = enabled ? "路线预览时准备周边路网" : "路网未启用"
+        streetStatus = enabled ? "路线预览时准备周边地图" : "周边地图未启用"
         if !enabled {
             streetTask?.cancel(); streetTask = nil
             requestedTiles = []; alignedStreets = []
+            alignedContext = .init(areas: [], landmarks: []); nearbyMapNames = []
         } else if let origin = routePoints.first, phase == .preview {
             prepareStreets(around: origin)
         }
@@ -112,41 +122,61 @@ final class CarDriveModel: NSObject, ObservableObject, CLLocationManagerDelegate
             wgs.longitude += gao.longitude - actual.longitude
         }
         guard CLLocationCoordinate2DIsValid(wgs) else { return }
-        let wanted = StreetTile.nearby(wgs)
+        let wanted = StreetTile.nearby(wgs, coverageMeters: StreetViewport.tileCoverageMeters)
         if wanted == requestedTiles && (!alignedStreets.isEmpty || Date().timeIntervalSince(streetUpdated) < 18) { return }
         requestedTiles = wanted; streetUpdated = Date()
-        streetStatus = "准备附近真实道路…"
+        streetStatus = "正在加载附近的地图…"
         let source = streetSource
         streetTask = Task { @MainActor [weak self] in
-            let roads = try? await source.load(wanted)
+            let map = try? await source.loadMap(wanted)
             guard let self, !Task.isCancelled else { return }
             self.streetTask = nil
             guard self.streetsEnabled, self.requestedTiles == wanted else { return }
-            self.alignedStreets = (roads ?? []).map {
+            self.alignedStreets = (map?.roads ?? []).map {
                 StreetVectorTile.Road(a: self.sdk.alignStreet($0.a), b: self.sdk.alignStreet($0.b))
             }
-            self.streetStatus = self.alignedStreets.isEmpty ? "没有可用路网，暂时只显示路线" : "附近真实道路已加载"
+            self.alignedContext = .init(
+                areas: (map?.context.areas ?? []).map { area in
+                    .init(kind: area.kind, rings: area.rings.map { $0.map(self.sdk.alignStreet) })
+                },
+                landmarks: (map?.context.landmarks ?? []).map { place in
+                    .init(kind: place.kind, name: place.name, point: self.sdk.alignStreet(place.point))
+                })
+            self.streetStatus = self.alignedStreets.isEmpty ? "未找到可用周边道路" : "已加载周边参考地图"
+            if self.phase == .preview, let selection = self.routePoints.first {
+                _ = self.context(around: selection, course: 0)
+            }
         }
     }
-    private func visibleRoads(around origin: CLLocationCoordinate2D) -> [Street] {
+    private func context(around origin: CLLocationCoordinate2D, course: Double) -> [MapFeature] {
         guard streetsEnabled else { return [] }
-        let rad = (typicalCourse ?? 0) * .pi / 180
-        let look = Vec(x: sin(rad) * 45, y: -cos(rad) * 45)
-        var candidates: [(Double, Street)] = []
-        var seen: Set<String> = []
-        for edge in alignedStreets {
-            let a = Route.project(edge.a, from: origin), b = Route.project(edge.b, from: origin)
-            let d = b - a, l = d.length
-            guard l >= 7, a.x.isFinite, a.y.isFinite, b.x.isFinite, b.y.isFinite,
-                  max(abs(a.x),abs(a.y),abs(b.x),abs(b.y)) <= 1200 else { continue }
-            let t = min(1,max(0,(look-a).dot(d)/d.dot(d)))
-            let gap = (a + d*t - look).length
-            if gap > 175 { continue }
-            let first = "\(Int(a.x/4)),\(Int(a.y/4))", last = "\(Int(b.x/4)),\(Int(b.y/4))"
-            let token = first < last ? first+":"+last : last+":"+first
-            if seen.insert(token).inserted { candidates.append((gap-min(l,130)*0.23, .init(a:a,b:b))) }
+        let areas = alignedContext.areas.map { a -> LocalMapContext.Footprint in
+            let kind: MapFeatureKind
+            switch a.kind {
+            case .building: kind = .building
+            case .residential: kind = .residential
+            case .park: kind = .park
+            case .water: kind = .water
+            }
+            return .init(kind: kind, rings: a.rings.map { $0.map { Route.project($0,from:origin) } })
         }
-        return candidates.sorted { $0.0 < $1.0 }.prefix(12).map { $0.1 }
+        let places = alignedContext.landmarks.map { p -> LocalMapContext.Place in
+            let kind: MapFeatureKind
+            switch p.kind {
+            case .settlement: kind = .district
+            case .school: kind = .school
+            case .civic:
+                if p.name.contains("医院") || p.name.contains("卫生院") { kind = .medical }
+                else if p.name.contains("车站") || p.name.contains("客运站") { kind = .transit }
+                else { kind = .landmark }
+            default: kind = .landmark
+            }
+            return .init(kind: kind, name: p.name, point: Route.project(p.point,from:origin))
+        }
+        let result = LocalMapContext.select(areas:areas,places:places,course:course)
+        let names = result.named.map { "\($0.kind.caption)：\($0.name)" }
+        if names != nearbyMapNames { nearbyMapNames = names }
+        return result.features
     }
     func allowSDK() {
         UserDefaults.standard.set(true, forKey: "drive.amap-privacy.v1")
@@ -199,6 +229,14 @@ final class CarDriveModel: NSObject, ObservableObject, CLLocationManagerDelegate
         guard !driving else { return }
         places = []; selected = place; message = "已选：\(place.name)"
     }
+    func resetDestination() {
+        stop()
+        searchGeneration = UUID()
+        busySearch = false
+        places = []
+        selected = nil
+        message = "输入城市和目的地"
+    }
     func plan() {
         guard selected != nil, phase == .idle, ready() else { return }
         switch permission.authorizationStatus {
@@ -210,9 +248,13 @@ final class CarDriveModel: NSObject, ObservableObject, CLLocationManagerDelegate
         default: message = "请在 iPhone 设置里为 Vice Grid 允许定位。"
         }
     }
-    func locationManagerDidChangeAuthorization(_ manager: CLLocationManager) {
+    nonisolated func locationManagerDidChangeAuthorization(_ manager: CLLocationManager) {
+        let status = manager.authorizationStatus
+        Task { @MainActor [weak self] in self?.receiveLocationAuthorization(status) }
+    }
+    private func receiveLocationAuthorization(_ status: CLAuthorizationStatus) {
         guard phase == .waitingGPS else { return }
-        switch manager.authorizationStatus {
+        switch status {
         case .authorizedAlways, .authorizedWhenInUse: beginPlan()
         case .restricted, .denied: phase = .idle; message = "未获得定位权限，无法自动确定起点。"
         default: break
@@ -240,9 +282,17 @@ final class CarDriveModel: NSObject, ObservableObject, CLLocationManagerDelegate
             let p = CLLocationCoordinate2D(latitude: lat, longitude: lon)
             return CLLocationCoordinate2DIsValid(p) ? p : nil
         }
+        guard meters > 0, let usableRoute = try? Route(mapped, suppliedTurns: []) else {
+            if phase == .planning {
+                phase = .idle
+                routePoints = []; matcher = nil; remaining = 0
+                message = "高德未返回可显示的路线，请尝试重新规划。"
+            }
+            return
+        }
         routePoints = mapped
-        remaining = max(0, meters)
-        matcher = try? Route(mapped, suppliedTurns: [])
+        remaining = meters
+        matcher = usableRoute
         if phase == .planning {
             phase = .preview
             if let start = mapped.first { prepareStreets(around: start) }
@@ -253,34 +303,83 @@ final class CarDriveModel: NSObject, ObservableObject, CLLocationManagerDelegate
         }
     }
     func start(simulation: Bool) {
-        guard phase == .preview, let link, link.beginExternalCarDisplay() else {
-            message = "请先停止其他正在运行的测试。"; return
+        guard phase == .preview else { return }
+        if let accessory = link, !accessory.beginExternalCarDisplay() {
+            message = "请先停止另一条路线或设备测试。"; return
         }
-        simulating = simulation; typicalCourse = nil
+        awaitingSimulationResume = false
         phase = .navigating
+        simulating = simulation; typicalCourse = nil
         message = simulation ? "高德模拟导航，非实时位置。" : "等待高德的实时驾车指引。"
         if !sdk.begin(simulated: simulation) {
-            link.endExternalCarDisplay()
+            link?.endExternalCarDisplay()
             phase = .preview; simulating = false; message = "高德未能开始导航。"
+        } else {
+            armPresentationWatchdog()
+            liveActivity.start(simulated: simulation)
         }
+    }
+    func setForegroundForSimulation(_ enabled: Bool) {
+        guard simulationForeground != enabled else { return }
+        simulationForeground = enabled
+        guard simulating && driving else { return }
+        sdk.setEmulatorPaused(!enabled)
+        livePresentation = nil
+        liveActivity.suspend()
+        if enabled {
+            presentationAt = ProcessInfo.processInfo.systemUptime
+            awaitingSimulationResume = true
+            message = "等待新的模拟指引…"
+        } else {
+            awaitingSimulationResume = false
+            message = "模拟已在后台暂停副屏更新。"
+            link?.publishExternalCar(nil)
+        }
+    }
+    private func armPresentationWatchdog() {
+        presentationWatchdog?.invalidate()
+        let timer = Timer(timeInterval:1,repeats:true) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self, self.livePresentation != nil || self.awaitingSimulationResume,
+                      ProcessInfo.processInfo.systemUptime - self.presentationAt >= 4.5 else { return }
+                let wasResuming = self.awaitingSimulationResume
+                self.awaitingSimulationResume = false
+                self.livePresentation = nil
+                self.liveActivity.suspend()
+                self.message = self.simulating
+                    ? (wasResuming ? "高德还未恢复模拟。可结束后重新开始。" : "等待更新后的模拟位置。")
+                    : "等待新的定位，已清除旧指引。"
+            }
+        }
+        presentationWatchdog = timer
+        RunLoop.main.add(timer, forMode:.common)
     }
     func stop() {
         generation = UUID()
+        presentationWatchdog?.invalidate()
+        presentationWatchdog = nil; livePresentation = nil; awaitingSimulationResume = false
         sdk.stop(); link?.endExternalCarDisplay()
+        liveActivity.finish()
         phase = .idle; routePoints = []; matcher = nil; simulating = false
-        currentRoad = ""; nextRoad = ""; remaining = 0
+        currentRoad = ""; nextRoad = ""; remaining = 0; nearbyMapNames = []
         message = "导航已停止，旧指引已清除。"
     }
     private func sdkState(_ event: String) {
         if event == "rerouting" && driving {
             phase = .rerouting
             message = "偏航：高德正在重算汽车路线。"
+            livePresentation = nil
+            liveActivity.suspend()
             link?.publishExternalCar(nil)
         } else if event == "rerouteReady" && phase == .rerouting {
             phase = .navigating
             message = "高德已重算路线，等待新指引。"
-        } else if (event == "weakGPS" || event == "staleGPS") && driving {
+        } else if event == "waitingSimulatedPosition" && driving && simulating {
+            message = "等待高德模拟位置；不会重复发送旧路线。"
+        } else if (event == "weakGPS" || event == "staleGPS") && driving && !simulating {
             message = "GPS 弱或已过期，副屏旧指引已清除。"
+            livePresentation = nil
+            liveActivity.suspend()
             link?.publishExternalCar(nil)
         } else if event == "arrival" || event == "simulationEnd" {
             let label = event == "arrival" ? "已到达目的地。" : "高德模拟导航结束。"
@@ -294,43 +393,49 @@ final class CarDriveModel: NSObject, ObservableObject, CLLocationManagerDelegate
         }
     }
     private func gotGuidance(_ data: [AnyHashable: Any]) {
-        guard phase == .navigating else { return }
+        guard phase == .navigating, !simulating || simulationForeground else { return }
         func num(_ k: String) -> Double? { (data[k] as? NSNumber)?.doubleValue }
-        guard let next = num("next"), next >= 0, let left = num("remaining"), left >= 0,
-              let k = num("icon") else { link?.publishExternalCar(nil); return }
+        guard let next = num("next"), (0...10_000_000).contains(next),
+              let left = num("remaining"), (0...10_000_000).contains(left),
+              let lat = num("lat"), let lon = num("lon"),
+              CLLocationCoordinate2DIsValid(.init(latitude: lat, longitude: lon)) else { return }
         remaining = Int(left)
         currentRoad = data["currentRoad"] as? String ?? ""
         nextRoad = data["road"] as? String ?? ""
-        let turn: Turn
-        switch Int(k) {
-        case 2, 4: turn = .left
-        case 3, 5: turn = .right
-        case 9, 20: turn = .straight
-        default:
-            message = "高德提示：\(Int(next)) 米后有复杂路口，请看手机确认。"
-            link?.publishExternalCar(nil)
-            return
-        }
-        let speed = num("speed")
+        let turn = Turn.amap(num("icon").flatMap { (0...255).contains($0) ? Int($0) : nil })
+        let speed = num("speed").flatMap { $0.isFinite && $0 >= 0 ? $0 : nil }
         if let heading = num("heading"), heading >= 0, heading < 360,
            (speed ?? 0) >= 4 || typicalCourse == nil { typicalCourse = heading }
-        var relative: [Vec] = [.init(x: 0, y: 0), .init(x: 0, y: 0)]
-        var streets: [Street] = []
-        if let lat = num("lat"), let lon = num("lon") {
-            let gao = CLLocationCoordinate2D(latitude: lat, longitude: lon)
-            prepareStreets(around: gao)
-            streets = visibleRoads(around: gao)
-            let pose = CLLocation(coordinate: gao, altitude: 0,
-                                  horizontalAccuracy: 8, verticalAccuracy: -1,
-                                  course: typicalCourse ?? 0, speed: (speed ?? 0) / 3.6, timestamp: Date())
-            if let geometry = matcher?.update(pose), geometry.points.count >= 2 { relative = geometry.points }
+        let gao = CLLocationCoordinate2D(latitude: lat, longitude: lon)
+        prepareStreets(around: gao)
+        let pose = CLLocation(coordinate: gao, altitude: 0,
+                              horizontalAccuracy: 8, verticalAccuracy: -1,
+                              course: typicalCourse ?? -1, speed: (speed ?? 0) / 3.6, timestamp: Date())
+        // Only a real matched slice is drawable. A short absence is handled by
+        // the receiver watchdog, not a dummy line or a misleading turn arrow.
+        guard let geometry = matcher?.update(pose), geometry.points.count >= 2 else { return }
+        let course = typicalCourse ?? geometry.course
+        let streets = streetsEnabled ? StreetViewport.select(alignedStreets.lazy.map {
+            Street(a: Route.project($0.a, from: gao), b: Route.project($0.b, from: gao))
+        }, course: course) : []
+        let step: String
+        switch turn {
+        case .left: step = "左转"
+        case .right: step = "右转"
+        case .straight: step = "直行"
+        default: step = "前方有复杂指引，请以高德播报为准"
         }
-        let step = turn == .left ? "左转" : turn == .right ? "右转" : "直行"
         let prefix = simulating ? "高德模拟：" : "汽车导航："
         message = "\(prefix)\(Int(next)) 米后\(step)"
         let total = matcher?.total ?? Double(max(1, remaining))
-        link?.publishExternalCar(.init(points: relative, turn: turn, next: next, remaining: left,
-                                      course: typicalCourse ?? 0, speed: speed,
-                                      progress: min(100, max(0, (1 - left / total) * 100)), streets: streets))
+        let frame = Snapshot(points:geometry.points,turn:turn,next:next,remaining:left,
+                             course:course,speed:speed,
+                             progress:min(100,max(0,(1-left/total)*100)),streets:streets,
+                             mapFeatures:context(around:gao,course:course))
+        presentationAt = ProcessInfo.processInfo.systemUptime
+        awaitingSimulationResume = false
+        livePresentation = frame
+        liveActivity.update(snapshot:frame)
+        link?.publishExternalCar(frame)
     }
 }

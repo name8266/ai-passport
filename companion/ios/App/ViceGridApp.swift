@@ -3,6 +3,7 @@ import CoreLocation
 import SwiftUI
 import MapKit
 import UniformTypeIdentifiers
+import UIKit
 
 final class PhoneLink: NSObject, ObservableObject, CBCentralManagerDelegate, CBPeripheralDelegate, CLLocationManagerDelegate {
     @Published private(set) var gps = "请选择目的地"
@@ -10,6 +11,7 @@ final class PhoneLink: NSObject, ObservableObject, CBCentralManagerDelegate, CBP
     @Published private(set) var onlinePreviewReady = false
     @Published private(set) var onlinePreviewMeters: Double?
     private var planningPreview = false
+    private var waitingForLocationPermission = false
     private var activeDestination: RideDestination?
     private var deviation = RideDeviationGate()
     private var onlineTask: Task<Void, Never>?
@@ -21,7 +23,9 @@ final class PhoneLink: NSObject, ObservableObject, CBCentralManagerDelegate, CBP
     }()
     var hasOnlineRouter: Bool { planner != nil }
     var hasSelectedOnlineDestination: Bool { activeDestination != nil }
-    @Published private(set) var bluetooth = "Bluetooth starting"
+    private static let passportOptInKey = "passport.bluetooth-opt-in.v1"
+    @Published private(set) var passportEnabled = UserDefaults.standard.bool(forKey: PhoneLink.passportOptInKey)
+    @Published private(set) var bluetooth = "未启用 Passport 联动"
     @Published private(set) var routing = false
     @Published private(set) var hasRoute = false
     @Published private(set) var ready = false
@@ -29,40 +33,98 @@ final class PhoneLink: NSObject, ObservableObject, CBCentralManagerDelegate, CBP
     @Published private(set) var externalCarActive = false
     @Published private(set) var demoStatus = "仅发送模拟路线，不读取 GPS。"
     private var demoAcknowledgedWrites = 0
+    private var demoTask: Task<Void, Never>?
     @Published private(set) var routeName = ""
     @Published private(set) var overview: [CLLocationCoordinate2D] = []
     @Published private(set) var mapPosition: MapCameraPosition = .automatic
-    @Published private(set) var streetStatus = "No optional road file"
-    private var radio: CBCentralManager!
+    @Published private(set) var streetStatus = "未导入周边道路"
+    private var radio: CBCentralManager?
     private var phoneGPS = CLLocationManager()
     private var device: CBPeripheral?
     private var inbox: CBCharacteristic?
+    private var versionCharacteristic: CBCharacteristic?
+    private var protocolVersion: UInt8 = 1
     private var route: Route?
     private var seq: UInt8 = 0
     private var pending: [Data] = []
-    private var latest: (Date, Snapshot?)?
+    private var latest: (TimeInterval, Snapshot?)?
+    private var batchStartedAt: TimeInterval?
+    private var inFlight: BLEFrameWindow.Write?
     private var busy = false
-    private enum BluetoothPhase: String { case idle, scanning, connecting, discovering, pairing, ready }
-    private var explicitRestart = false
+    private enum BluetoothPhase {
+        case idle, starting, scanning, connecting, discovering, pairing, ready
+
+        var displayName: String {
+            switch self {
+            case .idle: return "等待连接"
+            case .starting: return "启动蓝牙"
+            case .scanning: return "查找设备"
+            case .connecting: return "建立连接"
+            case .discovering: return "检查导航服务"
+            case .pairing: return "安全配对"
+            case .ready: return "导航联动"
+            }
+        }
+    }
+    @Published private(set) var explicitRestart = false
     private func errorSuffix(_ error: Error?) -> String {
         guard let e = error as NSError? else { return "" }
         return " (\(e.domain) \(e.code))"
     }
     private var bluetoothPhase: BluetoothPhase = .idle
+    var connecting: Bool { bluetoothPhase != .idle && bluetoothPhase != .ready || explicitRestart }
+    var connectedCapability: String {
+        switch protocolVersion {
+        case 4: return "周边地名"
+        case 3: return "周边地物"
+        default: return "导航路线"
+        }
+    }
     private var bluetoothToken = UUID()
     private var askedToLink = false
     private let service = CBUUID(string: Wire.service)
     private let write = CBUUID(string: Wire.write)
+    private let capability = CBUUID(string: Wire.capability)
 
     override init() {
         super.init()
-        radio = CBCentralManager(delegate: self, queue: .main,
-                                 options: [CBCentralManagerOptionRestoreIdentifierKey: "vice-grid-central"])
         phoneGPS.delegate = self
         phoneGPS.desiredAccuracy = kCLLocationAccuracyBestForNavigation
         phoneGPS.distanceFilter = kCLDistanceFilterNone
         phoneGPS.activityType = .automotiveNavigation
         phoneGPS.pausesLocationUpdatesAutomatically = false
+        // A stored choice means the user previously tapped Connect. Instantiate
+        // now to receive CoreBluetooth state restoration with the same identifier.
+        if passportEnabled { prepareRadio() }
+    }
+    private func prepareRadio() {
+        guard passportEnabled, radio == nil else { return }
+        setBluetooth(.starting, text: "正在启动蓝牙…")
+        radio = CBCentralManager(delegate: self, queue: .main,
+                                 options: [CBCentralManagerOptionRestoreIdentifierKey: "vice-grid-central"])
+    }
+    func stopUsingPassport() {
+        guard passportEnabled else { return }
+        passportEnabled = false
+        UserDefaults.standard.set(false, forKey: Self.passportOptInKey)
+        askedToLink = false
+        explicitRestart = false
+        demoTask?.cancel()
+        demoTask = nil
+        demoRunning = false
+        demoStatus = "仅发送模拟路线，不读取定位。"
+        // Drop local transport and ignore queued callbacks before asking Core
+        // Bluetooth to disconnect. System pairing and navigation stay intact.
+        let previousRadio = radio, previousDevice = device
+        radio = nil
+        previousRadio?.delegate = nil
+        latest = nil
+        clearLink()
+        setBluetooth(.idle, text: "未启用 Passport 联动")
+        previousRadio?.stopScan()
+        if let previousDevice, previousDevice.state != .disconnected {
+            previousRadio?.cancelPeripheralConnection(previousDevice)
+        }
     }
     func load(_ url: URL) {
         do {
@@ -77,10 +139,14 @@ final class PhoneLink: NSObject, ObservableObject, CBCentralManagerDelegate, CBP
             mapPosition = .automatic
             routeName = url.deletingPathExtension().lastPathComponent
             overviewRevision = UUID()
-            streetStatus = "No optional road file"
+            streetStatus = "未导入周边道路"
             hasRoute = true
-            gps = "Route ready"
-        } catch { gps = error.localizedDescription }
+            gps = "路线已就绪"
+        } catch let error as RouteError {
+            gps = error.localizedDescription
+        } catch {
+            gps = "无法读取路线文件，请检查文件后再试。"
+        }
     }
     func loadRoads(_ url: URL) {
         guard let origin = route?.origin else { return }
@@ -90,8 +156,8 @@ final class PhoneLink: NSObject, ObservableObject, CBCentralManagerDelegate, CBP
             let size = try url.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
             guard size <= 8_000_000 else { throw RouteError.tooLarge }
             route?.roads = try RoadLayer(data: Data(contentsOf: url, options: .mappedIfSafe), origin: origin)
-            streetStatus = "Road context loaded (local file)"
-        } catch { streetStatus = "Could not open road GeoJSON" }
+            streetStatus = "已加载本地道路"
+        } catch { streetStatus = "无法读取道路 GeoJSON 文件" }
     }
     func planOnline(_ destination: RideDestination) {
         guard !routing, !demoRunning, planner != nil else { return }
@@ -114,18 +180,23 @@ final class PhoneLink: NSObject, ObservableObject, CBCentralManagerDelegate, CBP
         guard !externalCarActive else { return }
         guard (hasRoute || activeDestination != nil), !routing, !demoRunning else { return }
         switch phoneGPS.authorizationStatus {
-        case .notDetermined: phoneGPS.requestWhenInUseAuthorization()
+        case .notDetermined:
+            waitingForLocationPermission = true
+            gps = "等待授予定位权限…"
+            phoneGPS.requestWhenInUseAuthorization()
         case .authorizedWhenInUse, .authorizedAlways: beginGPS()
-        default: gps = "Allow location in iPhone Settings."
+        default: gps = "请在 iPhone 的「设置」中允许定位。"
         }
     }
     private func beginGPS() {
-        routing = true; gps = "Waiting for GPS"
+        waitingForLocationPermission = false
+        routing = true; gps = "正在等待定位…"
         phoneGPS.allowsBackgroundLocationUpdates = !planningPreview
         phoneGPS.showsBackgroundLocationIndicator = !planningPreview
         phoneGPS.startUpdatingLocation()
     }
     func stop() {
+        waitingForLocationPermission = false
         routing = false
         onlineTask?.cancel()
         onlineTask = nil
@@ -135,24 +206,25 @@ final class PhoneLink: NSObject, ObservableObject, CBCentralManagerDelegate, CBP
         activeDestination = nil
         phoneGPS.stopUpdatingLocation()
         phoneGPS.allowsBackgroundLocationUpdates = false
-        gps = "Route stopped"
+        gps = "导航已停止"
         send(nil)
     }
     func locationManagerDidChangeAuthorization(_ manager: CLLocationManager) {
-        if (hasRoute || activeDestination != nil) && !routing && gps == "Waiting for location permission" &&
-            (manager.authorizationStatus == .authorizedWhenInUse || manager.authorizationStatus == .authorizedAlways) {
-            beginGPS()
+        guard waitingForLocationPermission, (hasRoute || activeDestination != nil), !routing else { return }
+        switch manager.authorizationStatus {
+        case .authorizedWhenInUse, .authorizedAlways: beginGPS()
+        case .restricted, .denied:
+            waitingForLocationPermission = false
+            gps = "请在 iPhone 的「设置」中允许定位。"
+        default: break
         }
     }
-    func startRequest() {
-        if phoneGPS.authorizationStatus == .notDetermined { gps = "Waiting for location permission" }
-        start()
-    }
+    func startRequest() { start() }
     func locationManager(_ manager: CLLocationManager, didUpdateLocations locations: [CLLocation]) {
         guard routing, let sample = locations.last else { return }
         guard let destination = activeDestination else {
             let next = route?.update(sample)
-            gps = next.map { "Next maneuver: \(Int($0.next.rounded())) m" } ?? "GPS weak or off route"
+            gps = next.map { "下一步指引：\(Int($0.next.rounded())) 米" } ?? "定位信号弱或已偏离路线"
             send(next)
             return
         }
@@ -214,12 +286,13 @@ final class PhoneLink: NSObject, ObservableObject, CBCentralManagerDelegate, CBP
             } catch {
                 guard self.routeGeneration == generation else { return }
                 self.stop()
-                self.gps = "算路失败：\(error.localizedDescription)"
+                let reason = (error as? LocalizedError)?.errorDescription ?? "请检查网络后再试。"
+                self.gps = "算路失败：\(reason)"
             }
         }
     }
     func locationManager(_ manager: CLLocationManager, didFailWithError error: Error) {
-        gps = "GPS unavailable"
+        gps = "暂时无法定位"
         send(nil)
     }
     // This bench sends a synthetic right turn through the normal BLE path.
@@ -228,25 +301,35 @@ final class PhoneLink: NSObject, ObservableObject, CBCentralManagerDelegate, CBP
         guard ready, !routing, !demoRunning, !externalCarActive else { return }
         demoRunning = true
         demoAcknowledgedWrites = 0
-        Task { @MainActor [weak self] in
+        demoTask = Task { @MainActor [weak self] in
             guard let self else { return }
-            defer { self.demoRunning = false }
+            defer {
+                if !Task.isCancelled {
+                    self.demoRunning = false
+                    self.demoTask = nil
+                }
+            }
             for distance in [160.0, 120.0, 80.0] {
+                guard !Task.isCancelled else { return }
                 guard self.ready else { self.demoStatus = "演示中断：蓝牙已断开。"; return }
                 self.demoStatus = "模拟右转：\(Int(distance)) 米"
                 self.send(self.demoFrame(distance: distance))
                 try? await Task.sleep(nanoseconds: 1_600_000_000)
             }
+            guard !Task.isCancelled else { return }
             guard self.ready else { self.demoStatus = "演示中断：蓝牙已断开。"; return }
             self.demoStatus = "暂停 6 秒：请看 Passport 是否清掉旧箭头。"
             try? await Task.sleep(nanoseconds: 6_000_000_000)
+            guard !Task.isCancelled else { return }
             guard self.ready else { self.demoStatus = "演示中断：蓝牙已断开。"; return }
             self.demoStatus = "恢复信号：请看是否重新显示右转 55 米。"
             self.send(self.demoFrame(distance: 55))
             try? await Task.sleep(nanoseconds: 2_400_000_000)
+            guard !Task.isCancelled else { return }
             guard self.ready else { self.demoStatus = "演示中断：蓝牙已断开。"; return }
             self.send(nil)
             try? await Task.sleep(nanoseconds: 700_000_000)
+            guard !Task.isCancelled else { return }
             self.demoStatus = self.ready
                 ? "演示结束；\(self.demoAcknowledgedWrites) 次蓝牙写入获确认。另请确认实体屏的变化。"
                 : "演示结束前蓝牙断开。"
@@ -281,22 +364,28 @@ final class PhoneLink: NSObject, ObservableObject, CBCentralManagerDelegate, CBP
     private func endBluetoothAttempt(_ message: String) {
         askedToLink = false
         explicitRestart = false
-        radio.stopScan()
+        radio?.stopScan()
         setBluetooth(.idle, text: message)
-        if let device { radio.cancelPeripheralConnection(device) }
+        if let device { radio?.cancelPeripheralConnection(device) }
     }
     func connect() {
         guard bluetoothPhase != .ready else { return }
+        if !passportEnabled {
+            passportEnabled = true
+            UserDefaults.standard.set(true, forKey: Self.passportOptInKey)
+        }
+        askedToLink = true
+        prepareRadio()
+        guard let radio else { return }
         guard radio.state == .poweredOn else {
             centralManagerDidUpdateState(radio)
             return
         }
-        askedToLink = true
         if let device, device.state != .disconnected {
             guard !explicitRestart else { return }
             explicitRestart = true
-            setBluetooth(.idle, text: "Restarting Bluetooth…", timeout: 5,
-                         timeoutText: "Could not restart. Close Vice Grid and reopen it.")
+            setBluetooth(.idle, text: "正在重新连接蓝牙…", timeout: 5,
+                         timeoutText: "重连失败，请退出并重新打开 Vice Grid。")
             radio.cancelPeripheralConnection(device)
             return
         }
@@ -304,52 +393,80 @@ final class PhoneLink: NSObject, ObservableObject, CBCentralManagerDelegate, CBP
         scan()
     }
     private func scan() {
-        guard askedToLink, device == nil, radio.state == .poweredOn else { return }
+        guard passportEnabled, let radio, askedToLink, device == nil, radio.state == .poweredOn else { return }
         radio.stopScan()
-        setBluetooth(.scanning, text: "Looking for ViceGrid", timeout: 12,
-                     timeoutText: "No Passport found. Move closer and tap Connect again.")
+        setBluetooth(.scanning, text: "正在查找 Passport…", timeout: 12,
+                     timeoutText: "未找到 Passport。请靠近设备，再点「连接 Passport」重试。")
         radio.scanForPeripherals(withServices: [service])
     }
     func centralManagerDidUpdateState(_ central: CBCentralManager) {
+        guard passportEnabled, central === radio else { return }
         switch central.state {
         case .poweredOn:
-            if device == nil, askedToLink { scan() }
-            else if device == nil { setBluetooth(.idle, text: "Ready to connect") }
+            if let device, askedToLink, bluetoothPhase == .starting || bluetoothPhase == .idle {
+                continueRestoredConnection(device)
+            } else if device == nil, askedToLink { scan() }
+            else if device == nil { setBluetooth(.idle, text: "可以连接 Passport") }
+        case .unknown:
+            if device == nil { setBluetooth(.starting, text: "正在启动蓝牙…") }
+        case .resetting:
+            clearLink()
+            explicitRestart = false
+            setBluetooth(.starting, text: "蓝牙正在恢复…")
         case .unauthorized:
             askedToLink = false
+            explicitRestart = false
             clearLink()
-            setBluetooth(.idle, text: "Allow Bluetooth for Vice Grid in iPhone Settings.")
+            setBluetooth(.idle, text: "请在 iPhone 的「设置」中允许 Vice Grid 使用蓝牙。")
         case .poweredOff:
-            askedToLink = false
+            explicitRestart = false
             clearLink()
-            setBluetooth(.idle, text: "Turn on Bluetooth on iPhone.")
+            setBluetooth(.idle, text: "请打开 iPhone 蓝牙。")
         default:
+            askedToLink = false
+            explicitRestart = false
             clearLink()
-            setBluetooth(.idle, text: "Bluetooth unavailable")
+            setBluetooth(.idle, text: "蓝牙暂不可用")
         }
     }
     func centralManager(_ central: CBCentralManager, willRestoreState dict: [String: Any]) {
-        guard let p = (dict[CBCentralManagerRestoredStatePeripheralsKey] as? [CBPeripheral])?.first,
-              p.state == .connected || p.state == .connecting else { return }
-        device = p; p.delegate = self; askedToLink = true
-        if p.state == .connected { discover(p) }
-        else { showConnecting() }
+        guard passportEnabled, central === radio, device == nil else { return }
+        let peripherals = dict[CBCentralManagerRestoredStatePeripheralsKey] as? [CBPeripheral]
+        if let p = peripherals?.first(where: { $0.state == .connected || $0.state == .connecting }) {
+            device = p
+            p.delegate = self
+            askedToLink = true
+            if central.state == .poweredOn { continueRestoredConnection(p) }
+        } else if let services = dict[CBCentralManagerRestoredStateScanServicesKey] as? [CBUUID],
+                  services.contains(service) {
+            askedToLink = true
+            if central.state == .poweredOn { scan() }
+        }
+    }
+    private func continueRestoredConnection(_ peripheral: CBPeripheral) {
+        radio?.stopScan()
+        switch peripheral.state {
+        case .connected: discover(peripheral)
+        case .connecting: showConnecting()
+        default: clearLink(); scan()
+        }
     }
     private func showConnecting() {
-        setBluetooth(.connecting, text: "Passport found. Connecting…", timeout: 12,
-                     timeoutText: "Passport found, but the Bluetooth connection timed out. Tap Connect to retry.")
+        setBluetooth(.connecting, text: "已找到 Passport，正在连接…", timeout: 12,
+                     timeoutText: "已找到 Passport，但连接超时。请点「连接 Passport」重试。")
     }
     func centralManager(_ central: CBCentralManager, didDiscover p: CBPeripheral,
                         advertisementData: [String: Any], rssi: NSNumber) {
-        guard askedToLink, bluetoothPhase == .scanning, device == nil else { return }
+        guard passportEnabled, central === radio, askedToLink,
+              bluetoothPhase == .scanning, device == nil else { return }
         device = p; p.delegate = self
-        radio.stopScan()
+        central.stopScan()
         showConnecting()
         if p.state == .connected { discover(p) }
-        else { radio.connect(p) }
+        else { central.connect(p) }
     }
     func centralManager(_ central: CBCentralManager, didConnect p: CBPeripheral) {
-        guard device === p else { return }
+        guard passportEnabled, central === radio, device === p else { return }
         // CoreBluetooth can deliver a late/duplicate success after restoration
         // already advanced this peripheral to discovery or secure GATT.
         // An out-of-order callback is not permission to cancel the active link.
@@ -358,61 +475,97 @@ final class PhoneLink: NSObject, ObservableObject, CBCentralManagerDelegate, CBP
     }
     private func discover(_ p: CBPeripheral) {
         p.delegate = self
-        setBluetooth(.discovering, text: "Checking the navigation service…", timeout: 8,
-                     timeoutText: "Connected, but the navigation service did not respond. Tap Connect to retry.")
+        setBluetooth(.discovering, text: "正在检查导航服务…", timeout: 8,
+                     timeoutText: "蓝牙已连接，但导航服务无响应。请点「连接 Passport」重试。")
         p.discoverServices([service])
     }
     func centralManager(_ central: CBCentralManager, didFailToConnect p: CBPeripheral, error: Error?) {
-        guard device === p else { return }
+        guard passportEnabled, central === radio, device === p else { return }
         let restarting = askedToLink && explicitRestart
         explicitRestart = false
         clearLink()
         if restarting { scan() }
         else if askedToLink {
-            endBluetoothAttempt("Bluetooth could not connect" + errorSuffix(error) + ". Tap Connect to retry.")
+            endBluetoothAttempt("蓝牙连接失败" + errorSuffix(error) + "。请点「连接 Passport」重试。")
         }
     }
     func centralManager(_ central: CBCentralManager, didDisconnectPeripheral p: CBPeripheral, error: Error?) {
-        guard device === p else { return }
+        guard passportEnabled, central === radio, device === p else { return }
         let phase = bluetoothPhase
         let restart = askedToLink && (explicitRestart || phase == .ready)
         explicitRestart = false
         clearLink()
         if restart { scan() }
         else if askedToLink {
-            endBluetoothAttempt("Bluetooth disconnected during \(phase.rawValue)" + errorSuffix(error) + ". Tap Connect to retry.")
+            endBluetoothAttempt("蓝牙在\(phase.displayName)时断开" + errorSuffix(error) + "。请点「连接 Passport」重试。")
         }
     }
     private func clearLink() {
-        device = nil; inbox = nil; ready = false; pending = []; busy = false
+        device?.delegate = nil
+        device = nil; inbox = nil; versionCharacteristic = nil; protocolVersion = 1
+        ready = false; pending = []; busy = false
+        batchStartedAt = nil; inFlight = nil
     }
     func peripheral(_ p: CBPeripheral, didDiscoverServices error: Error?) {
         guard device === p, bluetoothPhase == .discovering else { return }
         guard error == nil, let found = p.services?.first(where: { $0.uuid == service }) else {
-            endBluetoothAttempt("Passport navigation service unavailable" + errorSuffix(error) + ". Tap Connect to retry."); return
+            endBluetoothAttempt("Passport 导航服务不可用" + errorSuffix(error) + "。请点「连接 Passport」重试。"); return
         }
-        p.discoverCharacteristics([write], for: found)
+        p.discoverCharacteristics([write, capability], for: found)
     }
     func peripheral(_ p: CBPeripheral, didDiscoverCharacteristicsFor svc: CBService, error: Error?) {
         guard device === p, bluetoothPhase == .discovering else { return }
         guard error == nil, let c = svc.characteristics?.first(where: { $0.uuid == write && $0.properties.contains(.write) }) else {
-            endBluetoothAttempt("Passport route channel unavailable" + errorSuffix(error) + ". Tap Connect to retry."); return
+            endBluetoothAttempt("Passport 导航数据通道不可用" + errorSuffix(error) + "。请点「连接 Passport」重试。"); return
         }
         inbox = c
-        setBluetooth(.pairing, text: "Checking secure Bluetooth. Approve pairing if prompted.", timeout: 36,
-                     timeoutText: "Bluetooth pairing did not complete. Tap Connect and approve the prompt.")
+        if let version = svc.characteristics?.first(where: { $0.uuid == capability && $0.properties.contains(.read) }) {
+            versionCharacteristic = version
+            p.readValue(for: version)
+            // Fall back to the legacy contract without cancelling the BLE link.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self, weak p] in
+                guard let self, let p, self.device === p, self.versionCharacteristic === version,
+                      self.bluetoothPhase == .discovering else { return }
+                self.startSecureWrites()
+            }
+        } else {
+            startSecureWrites()
+        }
+    }
+    func peripheral(_ p: CBPeripheral, didUpdateValueFor c: CBCharacteristic, error: Error?) {
+        guard device === p, bluetoothPhase == .discovering, versionCharacteristic === c else { return }
+        if error == nil { protocolVersion = Wire.version(c.value) }
+        startSecureWrites()
+    }
+    private func startSecureWrites() {
+        versionCharacteristic = nil
+        setBluetooth(.pairing, text: "正在检查蓝牙安全连接。如弹出配对请求，请确认。", timeout: 36,
+                     timeoutText: "蓝牙未完成配对。请重新连接，并确认配对请求。")
         if latest == nil { send(nil) } else { advance() }
     }
     func peripheral(_ p: CBPeripheral, didWriteValueFor c: CBCharacteristic, error: Error?) {
         guard device === p, inbox === c, bluetoothPhase == .pairing || bluetoothPhase == .ready else { return }
         busy = false
-        if error != nil {
+        let completed = inFlight
+        inFlight = nil
+        if let failure = error as NSError? {
+            let now = ProcessInfo.processInfo.systemUptime
+            if bluetoothPhase == .ready, failure.domain == CBATTErrorDomain,
+               failure.code == CBATTError.Code.invalidAttributeValueLength.rawValue,
+               let completed, BLEFrameWindow.isExpiredContinuation(completed, now: now) {
+                pending.removeAll()
+                batchStartedAt = nil
+                if latest == nil { latest = (now,nil) }
+                advance()
+                return
+            }
             pending.removeAll()
+            batchStartedAt = nil
             latest = nil
-            endBluetoothAttempt("Passport rejected the Bluetooth write" + errorSuffix(error) + ". Tap Connect and approve pairing.")
+            endBluetoothAttempt("Passport 未接收蓝牙数据" + errorSuffix(error) + "。请重新连接，若弹出配对请求，请确认。")
             return
         }
-        if bluetoothPhase == .pairing { setBluetooth(.ready, text: "Passport connected securely") }
+        if bluetoothPhase == .pairing { setBluetooth(.ready, text: "Passport 已安全连接") }
         if demoRunning { demoAcknowledgedWrites += 1 }
         advance()
     }
@@ -432,24 +585,43 @@ final class PhoneLink: NSObject, ObservableObject, CBCentralManagerDelegate, CBP
         send(nil)
     }
     private func send(_ frame: Snapshot?) {
-        latest = (Date(), frame)
-        if frame == nil { pending.removeAll() }
+        guard passportEnabled else { return }
+        latest = (ProcessInfo.processInfo.systemUptime, frame)
+        if frame == nil { pending.removeAll(); batchStartedAt = nil }
         advance()
     }
     private func advance() {
-        guard !busy, let p = device, let c = inbox else { return }
+        guard passportEnabled, !busy, bluetoothPhase == .pairing || bluetoothPhase == .ready,
+              let p = device, let c = inbox else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        if !pending.isEmpty, let start = batchStartedAt, !BLEFrameWindow.shouldContinue(started: start, now: now) {
+            pending.removeAll()
+            batchStartedAt = nil
+            if latest == nil { latest = (now,nil) }
+        }
         if pending.isEmpty, let next = latest {
             latest = nil
+            batchStartedAt = now
             seq &+= 1
-            if abs(next.0.timeIntervalSinceNow) < 3, let frame = next.1 {
-                pending = Wire.packets(frame, seq: seq)
+            if BLEFrameWindow.isRecent(created: next.0, now: now), let frame = next.1 {
+                if frame.turn == .mapOnly && protocolVersion < 2 {
+                    // On a legacy Passport, never submit an unsupported turn and
+                    // trigger an ATT error. Allow existing data to time out.
+                    if bluetoothPhase == .pairing { pending = [Wire.clear(seq)] }
+                } else {
+                    pending = Wire.packets(frame, seq: seq, version: protocolVersion)
+                }
             } else {
                 pending = [Wire.clear(seq)]
             }
         }
         if !pending.isEmpty {
+            let packet = pending.removeFirst()
             busy = true
-            p.writeValue(pending.removeFirst(), for: c, type: .withResponse)
+            inFlight = .init(code: packet.first ?? 0, batchStartedAt: batchStartedAt ?? now)
+            p.writeValue(packet, for: c, type: .withResponse)
+        } else {
+            batchStartedAt = nil
         }
     }
 }
@@ -457,62 +629,25 @@ final class PhoneLink: NSObject, ObservableObject, CBCentralManagerDelegate, CBP
 @main struct ViceGridApp: App {
     @StateObject private var link = PhoneLink()
     @StateObject private var car = CarDriveModel()
-    @State private var importing = false
-    @State private var roadsFile = false
+    @Environment(\.scenePhase) private var scenePhase
+
     var body: some Scene {
         WindowGroup {
-            NavigationStack {
-                Form {
-                    CarDrivePanel(model: car)
-                    DisclosureGroup("试验性摩托算路（未配置服务）") {
-                        DestinationPanel(link: link)
-                    }.disabled(link.externalCarActive)
-                    Section("1. Passport") {
-                        Text(link.bluetooth)
-                        Button("Connect nearby ViceGrid") { link.connect() }.disabled(link.ready || link.bluetooth == "Restarting Bluetooth…")
-                    }
-                    Section("屏幕联动测试") {
-                        Button("发送模拟路线（约 14 秒）") { link.runScreenDemo() }
-                            .disabled(!link.ready || link.routing || link.demoRunning || link.externalCarActive)
-                        Text(link.demoStatus).font(.caption)
-                    }
-                    DisclosureGroup("开发测试工具（可选）") {
-                        Text(link.routeName.isEmpty ? "Choose a GPX track or route." : link.routeName)
-                        Button("Import GPX") { roadsFile = false; importing = true }
-                        if link.hasRoute {
-                            Button("Import road GeoJSON (optional)") { roadsFile = true; importing = true }
-                            Text(link.streetStatus).font(.caption)
-                        }
-                        Text(link.gps)
-                        if !link.overview.isEmpty {
-                            Map(initialPosition: link.mapPosition, interactionModes: [.pan, .zoom]) {
-                                MapPolyline(coordinates: link.overview).stroke(.purple, lineWidth: 4)
-                            }
-                            .id(link.overviewRevision)
-                            .frame(height: 165)
-                        }
-                        if link.routing { Button("Stop navigation", role: .destructive) { link.stop() } }
-                        else { Button("Start GPS guidance") { link.startRequest() }.disabled(!link.hasRoute || link.demoRunning || link.hasSelectedOnlineDestination) }
-                    }
-                    Section("On the device") {
-                        Text("Hold UP to toggle PHONE mode. The Passport clears a stale route after 4.5 seconds. This follows an imported route; it does not reroute or check restrictions.")
-                    }
-                }.navigationTitle("Vice Grid")
-                 .onAppear { car.connectDisplay(link) }
-                 .fileImporter(isPresented: $importing, allowedContentTypes:
-                    roadsFile ? [UTType(filenameExtension: "geojson") ?? .json, .json] :
-                    [UTType(filenameExtension: "gpx") ?? .xml, .xml]) { result in
-                    if case .success(let url) = result {
-                        if roadsFile { link.loadRoads(url) } else { link.load(url) }
-                    }
-                 }
-            }
+            ViceGridShell(link: link, car: car)
+                .preferredColorScheme(.dark)
+                .onAppear { car.connectDisplay(link) }
+                .onChange(of:scenePhase,initial:true) { _, scene in
+                    car.setForegroundForSimulation(scene != .background)
+                    UIApplication.shared.isIdleTimerDisabled = scene == .active && car.driving && car.simulating
+                }
+                .onChange(of:car.simulating) { _, simulated in
+                    UIApplication.shared.isIdleTimerDisabled = scenePhase == .active && car.driving && simulated
+                }
         }
     }
 }
 
-
-private struct DestinationPanel: View {
+struct DestinationPanel: View {
     @ObservedObject var link: PhoneLink
     @State private var query = ""
     @State private var matches: [MKMapItem] = []

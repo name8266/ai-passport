@@ -27,10 +27,10 @@ enum RidePlanningError: LocalizedError {
     case invalidDestination, invalidResponse, inadequateGPS, activeRequest
     var errorDescription: String? {
         switch self {
-        case .invalidDestination: return "Choose a valid destination."
-        case .invalidResponse: return "The route provider returned no usable route."
-        case .inadequateGPS: return "Wait for a recent, accurate location."
-        case .activeRequest: return "A route request is already running."
+        case .invalidDestination: return "请选择有效的目的地。"
+        case .invalidResponse: return "算路服务没有返回可用路线。"
+        case .inadequateGPS: return "请等待准确的定位后再试。"
+        case .activeRequest: return "正在规划路线，请稍候。"
         }
     }
 }

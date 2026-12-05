@@ -8,7 +8,7 @@ static void test_replay(void)
     gta_nav_t nav;
     gta_init(&nav);
     gta_snapshot_t shot = gta_snapshot(&nav);
-    assert(nav.mode == GTA_RUNNING && nav.zoom == 1);
+    assert(nav.mode == GTA_RUNNING && nav.zoom == GTA_DEFAULT_ZOOM);
     assert(shot.player.x == 0 && shot.player.y == 210);
     assert(shot.next_m == 150 && shot.remaining_m == 605 && shot.turn == GTA_RIGHT);
     gta_advance(&nav, 3000);
@@ -40,19 +40,22 @@ static void test_view(void)
 {
     gta_nav_t nav;
     gta_init(&nav);
-    gta_input(&nav, GTA_ZOOM_IN);
-    gta_input(&nav, GTA_ZOOM_IN);
-    assert(nav.zoom == 2);
-    for (int i = 0; i < 4; ++i) gta_input(&nav, GTA_ZOOM_OUT);
+    for (int i = 0; i < 12; ++i) gta_input(&nav, GTA_ZOOM_IN);
+    assert(nav.zoom == GTA_ZOOM_LEVELS - 1);
+    for (int i = 0; i < 12; ++i) gta_input(&nav, GTA_ZOOM_OUT);
     assert(nav.zoom == 0);
     const gta_point_t camera = {0, 0};
     gta_segment_t got;
-    assert(gta_project((gta_segment_t){{-200, 0}, {200, 0}}, camera, 1, &got));
+    assert(gta_project((gta_segment_t){{-200, 0}, {200, 0}}, camera, GTA_DEFAULT_ZOOM, &got));
     assert(got.a.x == 3 && got.b.x == GTA_MAP_W - 4 && got.b.y == GTA_ANCHOR_Y);
-    assert(gta_project((gta_segment_t){{0, 200}, {0, -200}}, camera, 2, &got));
+    assert(gta_project((gta_segment_t){{0, 200}, {0, -200}}, camera, GTA_DEFAULT_ZOOM + 1, &got));
     assert(got.a.y == GTA_MAP_H - 4 && got.b.y == 3);
-    assert(!gta_project((gta_segment_t){{200, -200}, {200, 200}}, camera, 0, &got));
+    assert(!gta_project((gta_segment_t){{450, -200}, {450, 200}}, camera, 0, &got));
     assert(!gta_project((gta_segment_t){{1, 1}, {2, 2}}, camera, 0, &got));
+    assert(gta_project((gta_segment_t){{-320,-500},{320,-500}}, camera, 0, &got));
+    assert(!gta_project((gta_segment_t){{-320,-500},{320,-500}}, camera, GTA_DEFAULT_ZOOM, &got));
+    assert(gta_zoom_scale(0) == 30 && gta_zoom_scale(GTA_ZOOM_LEVELS-1) == 195);
+    for (unsigned i = 1; i < GTA_ZOOM_LEVELS; ++i) assert(gta_zoom_scale(i) > gta_zoom_scale(i-1));
 }
 
 int main(void)

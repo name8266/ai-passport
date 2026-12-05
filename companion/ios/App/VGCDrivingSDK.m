@@ -20,6 +20,10 @@
 @property(nonatomic) BOOL navigating;
 @property(nonatomic) BOOL awaitingRoute;
 @property(nonatomic) BOOL weakGPS;
+@property(nonatomic) BOOL simulated;
+@property(nonatomic) BOOL emulatorPaused;
+@property(nonatomic, copy, nullable) NSDictionary *pendingSimulatedCue;
+@property(nonatomic) CFTimeInterval pendingSimulatedCueAt;
 @property(nonatomic, copy, nullable) NSDictionary *lastPose;
 @property(nonatomic) CFTimeInterval lastPoseAt;
 @end
@@ -93,6 +97,9 @@
 #if VG_AMAP
     if (!self.manager.naviRoute || self.navigating) return NO;
     self.navigating = YES;
+    self.simulated = simulated;
+    self.emulatorPaused = NO;
+    self.pendingSimulatedCue = nil;
     self.weakGPS = NO;
     self.lastPose = nil;
     self.lastPoseAt = 0;
@@ -113,10 +120,27 @@
     return coordinate;
 #endif
 }
+- (void)setEmulatorPaused:(BOOL)paused {
+#if VG_AMAP
+    if (!self.navigating || !self.simulated || self.emulatorPaused == paused) return;
+    self.emulatorPaused = paused;
+    self.lastPose = nil;
+    self.lastPoseAt = 0;
+    self.pendingSimulatedCue = nil;
+    if (paused) [self.manager pauseNavi];
+    else [self.manager resumeNavi];
+#else
+    (void)paused;
+#endif
+}
+
 - (void)stop {
 #if VG_AMAP
     self.awaitingRoute = NO;
     self.navigating = NO;
+    self.simulated = NO;
+    self.emulatorPaused = NO;
+    self.pendingSimulatedCue = nil;
     [self.manager stopNavi];
     self.manager.allowsBackgroundLocationUpdates = NO;
     self.manager.pausesLocationUpdatesAutomatically = YES;
@@ -187,30 +211,56 @@
 }
 - (void)driveManager:(AMapNaviDriveManager *)m updateGPSSignalStrength:(AMapNaviGPSSignalStrength)strength {
     (void)m;
-    self.weakGPS = (NSInteger)strength == 2;
-    if (self.navigating && self.weakGPS) [self emitState:@"weakGPS"];
+    // The emulator supplies its own fixes; the satellite signal for the
+    // handset is unrelated and must not suppress its navigation output.
+    if (!self.navigating || self.simulated) return;
+    BOOL wasWeak = self.weakGPS;
+    self.weakGPS = strength == AMapNaviGPSSignalStrengthWeak;
+    if (self.weakGPS && !wasWeak) [self emitState:@"weakGPS"];
 }
 - (void)driveManagerOnArrivedDestination:(AMapNaviDriveManager *)m { (void)m; if(self.navigating) { self.navigating = NO; [self emitState:@"arrival"]; } }
 - (void)driveManagerDidEndEmulatorNavi:(AMapNaviDriveManager *)m { (void)m; if(self.navigating) { self.navigating = NO; [self emitState:@"simulationEnd"]; } }
 - (void)driveManager:(AMapNaviDriveManager *)m updateNaviLocation:(AMapNaviLocation *)position {
     (void)m;
-    if (!self.navigating || !position.coordinate) return;
+    if (!self.navigating || self.emulatorPaused || !position.coordinate) return;
     self.lastPose = @{@"lat":@(position.coordinate.latitude), @"lon":@(position.coordinate.longitude),
                       @"speed":@(position.speed), @"heading":@(position.heading)};
     self.lastPoseAt = CACurrentMediaTime();
-}
-- (void)driveManager:(AMapNaviDriveManager *)m updateNaviInfo:(AMapNaviInfo *)info {
-    if(!info || !self.navigating || self.weakGPS) return;
-    NSDictionary *pose = self.lastPose;
-    if (!pose || CACurrentMediaTime() - self.lastPoseAt >= 3.5) {
-        [self emitState:@"staleGPS"]; return;
+    if (self.simulated && self.pendingSimulatedCue) {
+        NSDictionary *cue = self.pendingSimulatedCue;
+        self.pendingSimulatedCue = nil;
+        if (self.lastPoseAt - self.pendingSimulatedCueAt < 2.0)
+            [self publishGuidance:cue withPose:self.lastPose];
     }
-    [self emitRoute:m];
-    NSMutableDictionary *frame = [@{@"icon":@(info.iconType), @"next":@(info.segmentRemainDistance),
-        @"remaining":@(info.routeRemainDistance), @"road":info.nextRoadName ?: @"", @"currentRoad":info.currentRoadName ?: @""} mutableCopy];
+}
+- (void)publishGuidance:(NSDictionary *)cue withPose:(NSDictionary *)pose {
+    NSMutableDictionary *frame = [cue mutableCopy];
     [frame addEntriesFromDictionary:pose];
     NSDictionary *value = [frame copy];
-    dispatch_async(dispatch_get_main_queue(), ^{ if(self.navigating && self.onGuidance) self.onGuidance(value); });
+    dispatch_async(dispatch_get_main_queue(), ^{ if(self.navigating && !self.emulatorPaused && self.onGuidance) self.onGuidance(value); });
+}
+- (void)driveManager:(AMapNaviDriveManager *)m updateNaviInfo:(AMapNaviInfo *)info {
+    if (!info || !self.navigating || self.emulatorPaused || self.weakGPS) return;
+    [self emitRoute:m];
+    NSDictionary *cue = @{@"icon":@(info.iconType), @"next":@(info.segmentRemainDistance),
+        @"remaining":@(info.routeRemainDistance), @"road":info.nextRoadName ?: @"", @"currentRoad":info.currentRoadName ?: @""};
+    NSDictionary *pose = self.lastPose;
+    CFTimeInterval now = CACurrentMediaTime();
+    if (!pose || now - self.lastPoseAt >= 3.5) {
+        if (self.simulated) {
+            // The SDK can deliver the instruction before its upcoming emulator
+            // position. Pair it once with the next fresh position; never keep
+            // the Passport alive using repeated copies of an old frame.
+            self.pendingSimulatedCue = cue;
+            self.pendingSimulatedCueAt = now;
+            [self emitState:@"waitingSimulatedPosition"];
+        } else {
+            [self emitState:@"staleGPS"];
+        }
+        return;
+    }
+    self.pendingSimulatedCue = nil;
+    [self publishGuidance:cue withPose:pose];
 }
 #endif
 @end

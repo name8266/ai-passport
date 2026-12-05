@@ -12,3 +12,9 @@
 - [汽车算路](https://lbs.amap.com/api/ios-navi-sdk/guide/route-plan/drive-route-plan/)
 - [实时数据用于 HUD 与智能硬件](https://lbs.amap.com/api/ios-navi-sdk/guide/navigation-map/navi-info)
 - [隐私合规](https://lbs.amap.com/api/ios-navi-sdk/guide/create-project/ios-navi-privacy)
+
+### 手机界面与实时活动
+
+导航、Passport 设备和设置分开。系统允许实时活动时，开始导航会上岛并显示在锁屏。只显示下一条指引、距离和新鲜状态，不包含目的地、道路名或坐标，不把旧指引当作实时位置。
+
+模拟导航切到后台会暂停，回前台后继续，副屏和实时活动不保留旧箭头。实时导航启用高德后台定位；锁屏和蓝牙表现仍需用真实路线验收。不借音乐或无关后台服务让模拟强行常驻。

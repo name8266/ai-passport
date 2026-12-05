@@ -15,6 +15,10 @@
 - 添加字库前评估 Flash 与内部 RAM 影响；ESP32-C3 无 PSRAM。
 - 不提交许可不允许分发的字库。
 
+Vice Grid 的固定简体中文界面使用 `fonts/` 下的 14、20 像素 4 位字库子集。来源为 [Noto Sans CJK SC Regular，Sans2.004](https://github.com/notofonts/noto-cjk/blob/Sans2.004/Sans/OTF/SimplifiedChinese/NotoSansCJKsc-Regular.otf)，采用 [SIL OFL 1.1](fonts/OFL-NotoSansCJK.txt)，仓库不附带原始 OTF。各生成文件记录了完整转换参数，按参数与对应的 `.symbols.txt` 字符清单使用 `npx --package lv_font_conv@1.5.3 lv_font_conv` 重建。GTA 组件仅在 Vice Grid 固件中编入这些子集。固定清单不支持任意道路名、地点名。
+
+Vice Grid 的独立[地点字库](fonts/vice_grid_place_zh_14.c)使用相同的来源和许可，规格为 14 像素、2 位灰度。覆盖 GB2312 一级和二级汉字 6,763 个、可打印 ASCII，以及省略号、间隔号、全角括号。[生成脚本](fonts/generate_vice_grid_place_zh_14.py)包含精确的字符范围、源文件哈希和转换器版本。运行 `python3 assets/fonts/generate_vice_grid_place_zh_14.py /path/to/NotoSansCJKsc-Regular.otf` 可重新生成。此字库只用于地点名称，不作为全局默认字库；对于字库之外的文本需提供明确的显示降级方式，不视为支持所有汉字或 Unicode。
+
 ## 图片（images）
 
 可复用的源图与生成的显示资产放在 `images/`。
@@ -39,3 +43,7 @@
 - 与当前 BSP 音频路径匹配时优先采用 16 kHz、16 位单声道 PCM。
 - 嵌入音频前评估 Flash 与内部 RAM 成本；长录音应流式或分块。
 - 无再分发许可不提交媒体文件。
+
+## Vice Grid 海岸夜景主题
+
+手机资源目录包括原创海岸插画和不含透明通道的 1024 像素图标。插画只出现在待机页，不作为路线或地形数据，导航地图不复用游戏截图或素材。灵感来自美术总监 Aaron Garbut 在[原版画面访谈](https://www.gamespot.com/articles/grand-theft-auto-vice-city-graphics-qanda/1100-2881042/)提到的粉调建筑、夕阳和有色霓虹，以及 [Rockstar 原版游戏资料](https://www.rockstargames.com/games/vicecity)。手机、锁屏和 Passport 同用深海蓝和暖奶油白，薄荷色提示转向，亮粉集中给主路线。行驶界面不画虚构道路。

@@ -28,7 +28,7 @@ static uint32_t total_cm(void)
     for (size_t i = 0; i + 1 < GTA_ROUTE_COUNT; ++i) cm += seg_m(i) * 100U;
     return cm;
 }
-void gta_init(gta_nav_t *nav) { *nav = (gta_nav_t){.mode = GTA_RUNNING, .zoom = 1}; }
+void gta_init(gta_nav_t *nav) { *nav = (gta_nav_t){.mode = GTA_RUNNING, .zoom = GTA_DEFAULT_ZOOM}; }
 void gta_advance(gta_nav_t *nav, uint32_t elapsed_ms)
 {
     if (nav->mode != GTA_RUNNING) return;
@@ -44,7 +44,7 @@ void gta_advance(gta_nav_t *nav, uint32_t elapsed_ms)
 void gta_input(gta_nav_t *nav, gta_input_t input)
 {
     switch (input) {
-    case GTA_ZOOM_IN: if (nav->zoom < 2) ++nav->zoom; break;
+    case GTA_ZOOM_IN: if (nav->zoom < GTA_ZOOM_LEVELS - 1) ++nav->zoom; break;
     case GTA_ZOOM_OUT: if (nav->zoom > 0) --nav->zoom; break;
     case GTA_TOGGLE:
         if (nav->mode == GTA_DONE) nav->progress_cm = 0;
@@ -79,8 +79,7 @@ gta_snapshot_t gta_snapshot(const gta_nav_t *nav)
 }
 bool gta_project(gta_segment_t world, gta_point_t camera, unsigned zoom, gta_segment_t *result)
 {
-    static const int percent[] = {65, 95, 135};
-    const int s = percent[zoom < 3 ? zoom : 2];
+    const int s = gta_zoom_scale(zoom);
     int ax = GTA_ANCHOR_X + (world.a.x - camera.x) * s / 100;
     int ay = GTA_ANCHOR_Y + (world.a.y - camera.y) * s / 100;
     int bx = GTA_ANCHOR_X + (world.b.x - camera.x) * s / 100;

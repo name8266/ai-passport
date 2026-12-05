@@ -23,6 +23,9 @@ static const ble_uuid128_t SERVICE = BLE_UUID128_INIT(
     0xa1, 0x30, 0xe5, 0xf7, 0xa7, 0xaa, 0xdb, 0xbb, 0x45, 0x46, 0x5c, 0x49, 0x00, 0x6e, 0x50, 0xfe);
 static const ble_uuid128_t RX = BLE_UUID128_INIT(
     0xa1, 0x30, 0xe5, 0xf7, 0xa7, 0xaa, 0xdb, 0xbb, 0x45, 0x46, 0x5c, 0x49, 0x01, 0x6e, 0x50, 0xfe);
+/* Unprotected version byte only; route writes continue to require encryption. */
+static const ble_uuid128_t CAPABILITY = BLE_UUID128_INIT(
+    0xa1, 0x30, 0xe5, 0xf7, 0xa7, 0xaa, 0xdb, 0xbb, 0x45, 0x46, 0x5c, 0x49, 0x02, 0x6e, 0x50, 0xfe);
 static uint8_t s_addr;
 static QueueHandle_t s_updates;
 static gta_live_receiver_t s_receiver;
@@ -53,8 +56,16 @@ static int rx_write(uint16_t conn, uint16_t attr, struct ble_gatt_access_ctxt *c
     if (result == 2) status();
     return 0;
 }
+static int capability_read(uint16_t conn, uint16_t attr, struct ble_gatt_access_ctxt *ctx, void *arg)
+{
+    (void)conn; (void)attr; (void)arg;
+    if (ctx->op != BLE_GATT_ACCESS_OP_READ_CHR) return BLE_ATT_ERR_UNLIKELY;
+    const uint8_t version = GTA_LIVE_PROTOCOL_VERSION;
+    return os_mbuf_append(ctx->om, &version, sizeof(version)) ? BLE_ATT_ERR_INSUFFICIENT_RES : 0;
+}
 static const struct ble_gatt_chr_def CHARS[] = {
     {.uuid = &RX.u, .access_cb = rx_write, .flags = BLE_GATT_CHR_F_WRITE | BLE_GATT_CHR_F_WRITE_ENC},
+    {.uuid = &CAPABILITY.u, .access_cb = capability_read, .flags = BLE_GATT_CHR_F_READ},
     {0},
 };
 static const struct ble_gatt_svc_def SVCS[] = {
@@ -101,8 +112,9 @@ static int gap_event(struct ble_gap_event *event, void *arg)
         struct ble_gap_conn_desc desc;
         int rc = ble_gap_conn_find(event->enc_change.conn_handle, &desc);
         bool encrypted = rc == 0 && desc.sec_state.encrypted;
-        ESP_LOGI(TAG, "Link encryption: status=%d encrypted=%u",
-                 event->enc_change.status, (unsigned)encrypted);
+        unsigned bonded = rc == 0 && desc.sec_state.bonded;
+        ESP_LOGI(TAG, "Link encryption: status=%d encrypted=%u bonded=%u",
+                 event->enc_change.status, (unsigned)encrypted, bonded);
         if (!encrypted) {
             s_receiver.receiving = false;
             status();
@@ -133,6 +145,7 @@ static void on_reset(int reason)
 }
 static void on_sync(void)
 {
+    vice_bond_store_on_sync();
     if (ble_hs_util_ensure_addr(0) == 0 && ble_hs_id_infer_auto(0, &s_addr) == 0) advertise();
 }
 static void host_task(void *arg)
@@ -170,7 +183,6 @@ esp_err_t gta_ble_start(void)
     ble_hs_cfg.sync_cb = on_sync;
     ble_hs_cfg.reset_cb = on_reset;
     ble_store_config_init();
-    vice_bond_store_init();
     nimble_port_freertos_init(host_task);
     return ESP_OK;
 fail:

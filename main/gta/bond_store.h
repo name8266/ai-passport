@@ -1,4 +1,4 @@
 #pragma once
 
-/* Call after ble_store_config_init(), before starting NimBLE host. */
-void vice_bond_store_init(void);
+/* Call from NimBLE sync_cb, after its privacy startup and before advertising. */
+void vice_bond_store_on_sync(void);

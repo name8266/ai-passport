@@ -12,6 +12,7 @@ NS_ASSUME_NONNULL_BEGIN
 - (BOOL)planToLatitude:(double)latitude longitude:(double)longitude NS_SWIFT_NAME(plan(latitude:longitude:));
 - (BOOL)beginSimulation:(BOOL)simulated NS_SWIFT_NAME(begin(simulated:));
 - (CLLocationCoordinate2D)alignStreetCoordinate:(CLLocationCoordinate2D)coordinate NS_SWIFT_NAME(alignStreet(_:));
+- (void)setEmulatorPaused:(BOOL)paused NS_SWIFT_NAME(setEmulatorPaused(_:));
 - (void)stop;
 - (void)disable;
 @end
