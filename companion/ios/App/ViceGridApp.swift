@@ -23,6 +23,9 @@ final class PhoneLink: NSObject, ObservableObject, CBCentralManagerDelegate, CBP
     private var pending: [Data] = []
     private var latest: (Date, Snapshot?)?
     private var busy = false
+    private enum BluetoothPhase { case idle, scanning, connecting, discovering, pairing, ready }
+    private var bluetoothPhase: BluetoothPhase = .idle
+    private var bluetoothToken = UUID()
     private var askedToLink = false
     private let service = CBUUID(string: Wire.service)
     private let write = CBUUID(string: Wire.write)
@@ -106,66 +109,142 @@ final class PhoneLink: NSObject, ObservableObject, CBCentralManagerDelegate, CBP
         gps = "GPS unavailable"
         send(nil)
     }
+    private func setBluetooth(_ phase: BluetoothPhase, text: String,
+                              timeout: TimeInterval? = nil, timeoutText: String = "") {
+        let token = UUID()
+        bluetoothToken = token
+        bluetoothPhase = phase
+        bluetooth = text
+        ready = phase == .ready
+        guard let timeout else { return }
+        DispatchQueue.main.asyncAfter(deadline: .now() + timeout) { [weak self] in
+            guard let self, self.bluetoothToken == token else { return }
+            self.endBluetoothAttempt(timeoutText)
+        }
+    }
+    private func endBluetoothAttempt(_ message: String) {
+        askedToLink = false
+        radio.stopScan()
+        setBluetooth(.idle, text: message)
+        if let device { radio.cancelPeripheralConnection(device) }
+    }
     func connect() {
+        guard bluetoothPhase != .ready else { return }
+        guard radio.state == .poweredOn else {
+            centralManagerDidUpdateState(radio)
+            return
+        }
         askedToLink = true
+        if let device, device.state != .disconnected {
+            setBluetooth(.idle, text: "Restarting Bluetooth…", timeout: 5,
+                         timeoutText: "Could not restart. Close Vice Grid and reopen it.")
+            radio.cancelPeripheralConnection(device)
+            return
+        }
+        clearLink()
         scan()
     }
     private func scan() {
         guard askedToLink, device == nil, radio.state == .poweredOn else { return }
-        bluetooth = "Looking for ViceGrid"
+        radio.stopScan()
+        setBluetooth(.scanning, text: "Looking for ViceGrid", timeout: 12,
+                     timeoutText: "No Passport found. Move closer and tap Connect again.")
         radio.scanForPeripherals(withServices: [service])
     }
     func centralManagerDidUpdateState(_ central: CBCentralManager) {
-        if central.state == .poweredOn { bluetooth = "Ready to connect"; scan() }
-        else { ready = false; bluetooth = "Bluetooth unavailable" }
+        switch central.state {
+        case .poweredOn:
+            if device == nil, askedToLink { scan() }
+            else if device == nil { setBluetooth(.idle, text: "Ready to connect") }
+        case .unauthorized:
+            askedToLink = false
+            clearLink()
+            setBluetooth(.idle, text: "Allow Bluetooth for Vice Grid in iPhone Settings.")
+        case .poweredOff:
+            askedToLink = false
+            clearLink()
+            setBluetooth(.idle, text: "Turn on Bluetooth on iPhone.")
+        default:
+            clearLink()
+            setBluetooth(.idle, text: "Bluetooth unavailable")
+        }
     }
     func centralManager(_ central: CBCentralManager, willRestoreState dict: [String: Any]) {
-        if let p = (dict[CBCentralManagerRestoredStatePeripheralsKey] as? [CBPeripheral])?.first {
-            device = p; p.delegate = self; askedToLink = true
-            if p.state == .connected { p.discoverServices([service]) }
-        }
+        guard let p = (dict[CBCentralManagerRestoredStatePeripheralsKey] as? [CBPeripheral])?.first,
+              p.state == .connected || p.state == .connecting else { return }
+        device = p; p.delegate = self; askedToLink = true
+        if p.state == .connected { discover(p) }
+        else { showConnecting() }
+    }
+    private func showConnecting() {
+        setBluetooth(.connecting, text: "Passport found. Connecting…", timeout: 12,
+                     timeoutText: "Passport found, but the Bluetooth connection timed out. Tap Connect to retry.")
     }
     func centralManager(_ central: CBCentralManager, didDiscover p: CBPeripheral,
                         advertisementData: [String: Any], rssi: NSNumber) {
-        guard askedToLink, device == nil else { return }
-        device = p
+        guard askedToLink, bluetoothPhase == .scanning, device == nil else { return }
+        device = p; p.delegate = self
         radio.stopScan()
-        bluetooth = "Connecting"
-        radio.connect(p)
+        showConnecting()
+        if p.state == .connected { discover(p) }
+        else { radio.connect(p) }
     }
     func centralManager(_ central: CBCentralManager, didConnect p: CBPeripheral) {
-        p.delegate = self; p.discoverServices([service])
-        bluetooth = "Discovering navigation service"
+        guard device === p, askedToLink, bluetoothPhase == .connecting else {
+            if device === p { radio.cancelPeripheralConnection(p) }
+            return
+        }
+        discover(p)
     }
-    func centralManager(_ central: CBCentralManager, didFailToConnect p: CBPeripheral, error: Error?) { drop() }
-    func centralManager(_ central: CBCentralManager, didDisconnectPeripheral p: CBPeripheral, error: Error?) { drop() }
-    private func drop() {
+    private func discover(_ p: CBPeripheral) {
+        p.delegate = self
+        setBluetooth(.discovering, text: "Checking the navigation service…", timeout: 8,
+                     timeoutText: "Connected, but the navigation service did not respond. Tap Connect to retry.")
+        p.discoverServices([service])
+    }
+    func centralManager(_ central: CBCentralManager, didFailToConnect p: CBPeripheral, error: Error?) {
+        guard device === p else { return }
+        let restarting = askedToLink && bluetoothPhase == .idle
+        clearLink()
+        if restarting { scan() }
+        else if askedToLink { endBluetoothAttempt("Bluetooth could not connect. Tap Connect to retry.") }
+    }
+    func centralManager(_ central: CBCentralManager, didDisconnectPeripheral p: CBPeripheral, error: Error?) {
+        guard device === p else { return }
+        let reconnect = askedToLink
+        clearLink()
+        if reconnect { scan() }
+    }
+    private func clearLink() {
         device = nil; inbox = nil; ready = false; pending = []; busy = false
-        bluetooth = "Disconnected"
-        scan()
     }
     func peripheral(_ p: CBPeripheral, didDiscoverServices error: Error?) {
-        guard let found = p.services?.first(where: { $0.uuid == service }) else {
-            radio.cancelPeripheralConnection(p); return
+        guard device === p, bluetoothPhase == .discovering else { return }
+        guard error == nil, let found = p.services?.first(where: { $0.uuid == service }) else {
+            endBluetoothAttempt("Passport navigation service unavailable. Tap Connect to retry."); return
         }
         p.discoverCharacteristics([write], for: found)
     }
     func peripheral(_ p: CBPeripheral, didDiscoverCharacteristicsFor svc: CBService, error: Error?) {
-        guard let c = svc.characteristics?.first(where: { $0.uuid == write && $0.properties.contains(.write) }) else {
-            radio.cancelPeripheralConnection(p); return
+        guard device === p, bluetoothPhase == .discovering else { return }
+        guard error == nil, let c = svc.characteristics?.first(where: { $0.uuid == write && $0.properties.contains(.write) }) else {
+            endBluetoothAttempt("Passport route channel unavailable. Tap Connect to retry."); return
         }
-        inbox = c; ready = true; bluetooth = "Passport connected"
+        inbox = c
+        setBluetooth(.pairing, text: "Checking secure Bluetooth. Approve pairing if prompted.", timeout: 36,
+                     timeoutText: "Bluetooth pairing did not complete. Tap Connect and approve the prompt.")
         if latest == nil { send(nil) } else { advance() }
     }
     func peripheral(_ p: CBPeripheral, didWriteValueFor c: CBCharacteristic, error: Error?) {
+        guard device === p, inbox === c, bluetoothPhase == .pairing || bluetoothPhase == .ready else { return }
         busy = false
         if error != nil {
             pending.removeAll()
-            bluetooth = "Write rejected; unlock iPhone and check Bluetooth pairing"
             latest = nil
+            endBluetoothAttempt("Passport rejected the Bluetooth write. Tap Connect and approve pairing.")
             return
         }
-        bluetooth = "Passport connected"
+        if bluetoothPhase == .pairing { setBluetooth(.ready, text: "Passport connected securely") }
         advance()
     }
     private func send(_ frame: Snapshot?) {
@@ -201,7 +280,7 @@ final class PhoneLink: NSObject, ObservableObject, CBCentralManagerDelegate, CBP
                 Form {
                     Section("1. Passport") {
                         Text(link.bluetooth)
-                        Button("Connect nearby ViceGrid") { link.connect() }
+                        Button("Connect nearby ViceGrid") { link.connect() }.disabled(link.ready)
                     }
                     Section("2. Route") {
                         Text(link.routeName.isEmpty ? "Choose a GPX track or route." : link.routeName)
