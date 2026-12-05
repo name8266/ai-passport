@@ -22,12 +22,13 @@ struct Snapshot {
     let streets: [Street]
 }
 enum RouteError: LocalizedError {
-    case invalidGPX, tooLarge, multipleTracks
+    case invalidGPX, tooLarge, multipleTracks, unsupportedInstructions
     var errorDescription: String? {
         switch self {
         case .invalidGPX: return "No usable route in this GPX file."
         case .tooLarge: return "GPX exceeds the import limit. Export a smaller route."
         case .multipleTracks: return "Export one continuous track or route per GPX file."
+        case .unsupportedInstructions: return "Passport cannot display one of this route’s maneuvers safely."
         }
     }
 }
@@ -69,24 +70,35 @@ struct Route {
     private var along: Double?
     private var lastSample: Date?
     let total: Double
-    init(_ coordinates: [CLLocationCoordinate2D]) throws {
+    init(_ coordinates: [CLLocationCoordinate2D], suppliedTurns: [RideCue]? = nil) throws {
         guard let origin = coordinates.first else { throw RouteError.invalidGPX }
         self.origin = origin
         var points: [Vec] = []
         var dist: [Double] = []
+        var lookup: [Int] = []
         for c in coordinates {
             let p = Self.project(c, from: origin)
             let leg = points.last.map { (p - $0).length } ?? 0
-            if !points.isEmpty && leg < 2 { continue }
+            if !points.isEmpty && leg < 2 { lookup.append(points.count - 1); continue }
             points.append(p); dist.append((dist.last ?? 0) + leg)
+            lookup.append(points.count - 1)
         }
         guard points.count >= 2, let last = dist.last, last >= 8 else { throw RouteError.invalidGPX }
         self.points = points; self.distance = dist; total = last
         var turns: [(Int, Turn)] = []
+        if let suppliedTurns {
+            for cue in suppliedTurns {
+                guard lookup.indices.contains(cue.shapeIndex), let turn = Turn(rawValue: cue.kind) else {
+                    throw RouteError.unsupportedInstructions
+                }
+                if turn == .left || turn == .right { turns.append((lookup[cue.shapeIndex], turn)) }
+            }
+        } else {
         for i in 1..<(points.count - 1) {
             let a = points[i] - points[i - 1], b = points[i + 1] - points[i]
             let angle = atan2(a.x * b.y - a.y * b.x, a.dot(b)) * 180 / .pi
             if abs(angle) >= 25 { turns.append((i, angle > 0 ? .right : .left)) }
+        }
         }
         self.turnAt = turns
     }
@@ -115,7 +127,7 @@ struct Route {
         along = match.meters; lastSample = location.timestamp
         let left = total - match.meters
         let nextTurn = turnAt.first { distance[$0.index] - match.meters > 5 }
-        let turn = nextTurn?.turn ?? .arrive
+        let turn = nextTurn?.turn ?? (left < 35 ? .arrive : .straight)
         let next = nextTurn.map { distance[$0.index] - match.meters } ?? left
         let leg = points[match.i + 1] - points[match.i]
         let inferred = atan2(leg.x, -leg.y) * 180 / .pi

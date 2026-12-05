@@ -5,7 +5,18 @@ import MapKit
 import UniformTypeIdentifiers
 
 final class PhoneLink: NSObject, ObservableObject, CBCentralManagerDelegate, CBPeripheralDelegate, CLLocationManagerDelegate {
-    @Published private(set) var gps = "Import a GPX route"
+    @Published private(set) var gps = "请选择目的地"
+    @Published private(set) var overviewRevision = UUID()
+    private var activeDestination: RideDestination?
+    private var deviation = RideDeviationGate()
+    private var onlineTask: Task<Void, Never>?
+    private var routeGeneration = UUID()
+    private lazy var planner: RidePlanner? = {
+        guard let value = Bundle.main.object(forInfoDictionaryKey: "ViceGridPrivateMotorcycleRouteURL") as? String,
+              let endpoint = URL(string: value), let provider = ValhallaMotorcycleRouter(endpoint: endpoint) else { return nil }
+        return RidePlanner(provider: provider)
+    }()
+    var hasOnlineRouter: Bool { planner != nil }
     @Published private(set) var bluetooth = "Bluetooth starting"
     @Published private(set) var routing = false
     @Published private(set) var hasRoute = false
@@ -60,6 +71,7 @@ final class PhoneLink: NSObject, ObservableObject, CBCentralManagerDelegate, CBP
             overview = points
             mapPosition = .automatic
             routeName = url.deletingPathExtension().lastPathComponent
+            overviewRevision = UUID()
             streetStatus = "No optional road file"
             hasRoute = true
             gps = "Route ready"
@@ -76,8 +88,16 @@ final class PhoneLink: NSObject, ObservableObject, CBCentralManagerDelegate, CBP
             streetStatus = "Road context loaded (local file)"
         } catch { streetStatus = "Could not open road GeoJSON" }
     }
+    func startOnline(_ destination: RideDestination) {
+        guard !routing, !demoRunning, planner != nil else { return }
+        route = nil; overview = []; hasRoute = false
+        activeDestination = destination
+        deviation = RideDeviationGate()
+        routeName = destination.name
+        startRequest()
+    }
     func start() {
-        guard hasRoute, !routing, !demoRunning else { return }
+        guard (hasRoute || activeDestination != nil), !routing, !demoRunning else { return }
         switch phoneGPS.authorizationStatus {
         case .notDetermined: phoneGPS.requestWhenInUseAuthorization()
         case .authorizedWhenInUse, .authorizedAlways: beginGPS()
@@ -92,13 +112,18 @@ final class PhoneLink: NSObject, ObservableObject, CBCentralManagerDelegate, CBP
     }
     func stop() {
         routing = false
+        onlineTask?.cancel()
+        onlineTask = nil
+        routeGeneration = UUID()
+        if activeDestination != nil { route = nil; overview = []; hasRoute = false }
+        activeDestination = nil
         phoneGPS.stopUpdatingLocation()
         phoneGPS.allowsBackgroundLocationUpdates = false
         gps = "Route stopped"
         send(nil)
     }
     func locationManagerDidChangeAuthorization(_ manager: CLLocationManager) {
-        if hasRoute && !routing && gps == "Waiting for location permission" &&
+        if (hasRoute || activeDestination != nil) && !routing && gps == "Waiting for location permission" &&
             (manager.authorizationStatus == .authorizedWhenInUse || manager.authorizationStatus == .authorizedAlways) {
             beginGPS()
         }
@@ -109,9 +134,63 @@ final class PhoneLink: NSObject, ObservableObject, CBCentralManagerDelegate, CBP
     }
     func locationManager(_ manager: CLLocationManager, didUpdateLocations locations: [CLLocation]) {
         guard routing, let sample = locations.last else { return }
+        guard let destination = activeDestination else {
+            let next = route?.update(sample)
+            gps = next.map { "Next maneuver: \(Int($0.next.rounded())) m" } ?? "GPS weak or off route"
+            send(next)
+            return
+        }
+        let now = Date()
+        let fix = RideFix(coordinate: .init(lat: sample.coordinate.latitude, lon: sample.coordinate.longitude),
+                          horizontalAccuracy: sample.horizontalAccuracy, at: sample.timestamp)
+        guard fix.isFresh(at: now) else {
+            _ = deviation.observe(fix, match: .unknown, now: now)
+            if onlineTask == nil { gps = "定位精度不足，已暂停转向提示。" }
+            send(nil); return
+        }
+        guard onlineTask == nil else { return }
+        guard route != nil else {
+            calculateOnline(destination, fix: fix, now: now, isReroute: false)
+            return
+        }
         let next = route?.update(sample)
-        gps = next.map { "Next maneuver: \(Int($0.next.rounded())) m" } ?? "GPS weak or off route"
-        send(next)
+        let action = deviation.observe(fix, match: next == nil ? .offRoute : .onRoute, now: now)
+        switch action {
+        case .keepGuidance:
+            gps = "下一步还有 \(Int((next?.next ?? 0).rounded())) 米"
+            send(next)
+        case .clearGuidance:
+            gps = "尚未匹配到路线，已暂停提示。"
+            send(nil)
+        case .requestReroute:
+            calculateOnline(destination, fix: fix, now: now, isReroute: true)
+        }
+    }
+    private func calculateOnline(_ destination: RideDestination, fix: RideFix, now: Date, isReroute: Bool) {
+        guard onlineTask == nil, let planner else { return }
+        let generation = routeGeneration
+        gps = isReroute ? "已偏航，正在重新规划摩托路线…" : "正在规划摩托路线…"
+        send(nil)
+        onlineTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer { if self.routeGeneration == generation { self.onlineTask = nil } }
+            do {
+                let answer = try await planner.route(to: destination, from: fix, now: now)
+                guard self.routeGeneration == generation, self.routing, !Task.isCancelled else { return }
+                let coordinates = answer.points.map { CLLocationCoordinate2D(latitude: $0.lat, longitude: $0.lon) }
+                self.route = try Route(coordinates, suppliedTurns: answer.cues)
+                self.overview = coordinates
+                self.overviewRevision = UUID()
+                self.hasRoute = true
+                self.gps = "路线已更新，等待最新定位。"
+            } catch is CancellationError {
+                return
+            } catch {
+                guard self.routeGeneration == generation else { return }
+                self.stop()
+                self.gps = "算路失败：\(error.localizedDescription)"
+            }
+        }
     }
     func locationManager(_ manager: CLLocationManager, didFailWithError error: Error) {
         gps = "GPS unavailable"
@@ -342,6 +421,7 @@ final class PhoneLink: NSObject, ObservableObject, CBCentralManagerDelegate, CBP
         WindowGroup {
             NavigationStack {
                 Form {
+                    DestinationPanel(link: link)
                     Section("1. Passport") {
                         Text(link.bluetooth)
                         Button("Connect nearby ViceGrid") { link.connect() }.disabled(link.ready || link.bluetooth == "Restarting Bluetooth…")
@@ -351,7 +431,7 @@ final class PhoneLink: NSObject, ObservableObject, CBCentralManagerDelegate, CBP
                             .disabled(!link.ready || link.routing || link.demoRunning)
                         Text(link.demoStatus).font(.caption)
                     }
-                    Section("2. Route") {
+                    DisclosureGroup("开发测试工具（可选）") {
                         Text(link.routeName.isEmpty ? "Choose a GPX track or route." : link.routeName)
                         Button("Import GPX") { roadsFile = false; importing = true }
                         if link.hasRoute {
@@ -363,7 +443,7 @@ final class PhoneLink: NSObject, ObservableObject, CBCentralManagerDelegate, CBP
                             Map(initialPosition: link.mapPosition, interactionModes: [.pan, .zoom]) {
                                 MapPolyline(coordinates: link.overview).stroke(.purple, lineWidth: 4)
                             }
-                            .id(link.routeName)
+                            .id(link.overviewRevision)
                             .frame(height: 165)
                         }
                         if link.routing { Button("Stop navigation", role: .destructive) { link.stop() } }
@@ -381,6 +461,75 @@ final class PhoneLink: NSObject, ObservableObject, CBCentralManagerDelegate, CBP
                     }
                  }
             }
+        }
+    }
+}
+
+
+private struct DestinationPanel: View {
+    @ObservedObject var link: PhoneLink
+    @State private var query = ""
+    @State private var matches: [MKMapItem] = []
+    @State private var chosen: MKMapItem?
+    @State private var searchMessage = ""
+    @State private var searching = false
+    var body: some View {
+        Section("摩托目的地") {
+            if !link.hasOnlineRouter {
+                Text("当前构建未配置经过验证的摩托算路服务，不能开始实时导航。")
+                    .foregroundStyle(.secondary)
+            }
+            TextField("输入城市和目的地", text: $query)
+                .textInputAutocapitalization(.never)
+                .submitLabel(.search)
+                .onSubmit(search)
+                .disabled(link.routing)
+            Button(searching ? "搜索中…" : "搜索目的地", action: search)
+                .disabled(query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || searching || link.routing)
+            if !searchMessage.isEmpty { Text(searchMessage).font(.caption) }
+            ForEach(Array(matches.enumerated()), id: \.offset) { _, item in
+                Button {
+                    chosen = item
+                    matches = []
+                } label: {
+                    VStack(alignment: .leading) {
+                        Text(item.name ?? "目的地")
+                        if let address = item.placemark.title { Text(address).font(.caption) }
+                    }
+                }.disabled(link.routing)
+            }
+            if let chosen {
+                Text("目的地：\(chosen.name ?? "已选地点")")
+                if link.routing {
+                    Button("停止导航", role: .destructive) { link.stop() }
+                } else {
+                    Button("开始摩托导航") {
+                        let p = chosen.placemark.coordinate
+                        link.startOnline(.init(name: chosen.name ?? "已选地点",
+                                               coordinate: .init(lat: p.latitude, lon: p.longitude)))
+                    }
+                    .disabled(!link.hasOnlineRouter || link.demoRunning)
+                }
+            }
+            Text(link.gps).font(.caption)
+            Text("地点搜索由 Apple 地图提供。开始算路时，起点和终点会发送给配置的摩托路线服务。")
+                .font(.caption).foregroundStyle(.secondary)
+        }
+    }
+    private func search() {
+        guard !searching, !link.routing else { return }
+        let name = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !name.isEmpty else { return }
+        searching = true; matches = []; chosen = nil; searchMessage = ""
+        Task { @MainActor in
+            defer { searching = false }
+            do {
+                let request = MKLocalSearch.Request()
+                request.naturalLanguageQuery = name
+                let result = try await MKLocalSearch(request: request).start()
+                matches = Array(result.mapItems.prefix(6))
+                if matches.isEmpty { searchMessage = "没有找到，试试加上城市或街道名。" }
+            } catch { searchMessage = "地点搜索失败，请检查网络后再试。" }
         }
     }
 }

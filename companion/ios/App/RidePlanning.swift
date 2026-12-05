@@ -11,9 +11,14 @@ struct RideDestination: Equatable, Sendable {
     let name: String
     let coordinate: RideCoordinate
 }
+struct RideCue: Equatable, Sendable {
+    let shapeIndex: Int
+    let kind: UInt8  // Matches the Passport route protocol (left=1, right=2).
+}
 struct RidePlan: Equatable, Sendable {
     let points: [RideCoordinate]
     let distanceMeters: Double
+    var cues: [RideCue]? = nil
 }
 protocol RideRouting: Sendable {
     func route(from origin: RideCoordinate, to destination: RideCoordinate) async throws -> RidePlan
